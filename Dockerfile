@@ -34,7 +34,7 @@ ENTRYPOINT ["systemowl-voice"]
 CMD ["serve"]
 
 # ---- Frontend runtime (static files + reverse proxy to the backend) ----------
-FROM nginx:1.27-alpine AS frontend
+FROM nginxinc/nginx-unprivileged:1.27-alpine AS frontend
 COPY deploy/nginx/default.conf /etc/nginx/conf.d/default.conf
 COPY --from=web /web/dist /usr/share/nginx/html
 EXPOSE 8081

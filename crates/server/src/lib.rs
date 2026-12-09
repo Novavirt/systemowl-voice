@@ -9,6 +9,7 @@ pub mod desk;
 pub mod error;
 pub mod mail;
 pub mod openapi;
+pub mod outbound;
 pub mod ratelimit;
 pub mod state;
 pub mod twilio;

@@ -34,11 +34,23 @@ pub struct AgentConfig {
     pub verification_required: VerificationLevel,
     /// Provider-neutral effort hint for latency/quality tradeoff.
     pub effort: Option<String>,
+    /// Transcription notice spoken after the AI disclosure (None when
+    /// transcripts are not stored).
+    #[serde(default)]
+    pub transcript_notice: Option<String>,
 }
 
 impl AgentConfig {
     /// A greeting that always discloses the AI nature of the agent.
     pub fn disclosed_greeting(&self) -> String {
+        let base = self.ai_disclosed_greeting();
+        match self.transcript_notice.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+            Some(n) => format!("{base} {n}"),
+            None => base,
+        }
+    }
+
+    fn ai_disclosed_greeting(&self) -> String {
         let g = self.greeting.trim();
         let lower = g.to_lowercase();
         let discloses =
@@ -101,6 +113,8 @@ pub struct CallState {
     pub last_escalation: Option<EscalationDecision>,
     pub failed_troubleshooting_attempts: u32,
     pub end_requested: Option<crate::engine::SessionEnd>,
+    /// The caller opted out of transcript retention for this call.
+    pub transcript_opt_out: bool,
     pub stats: CallStats,
 }
 
@@ -122,6 +136,7 @@ impl CallState {
             last_escalation: None,
             failed_troubleshooting_attempts: 0,
             end_requested: None,
+            transcript_opt_out: false,
             stats: CallStats::default(),
         }
     }

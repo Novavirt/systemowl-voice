@@ -1,6 +1,17 @@
-# Example TLS termination with automatic HTTPS (Let's Encrypt).
-# Replace voice.example.com with your domain and set PUBLIC_BASE_URL=https://voice.example.com.
-voice.example.com {
-    encode gzip
-    reverse_proxy 127.0.0.1:8081
+# Automatic HTTPS (Let's Encrypt). Used by the `tls` compose profile.
+# Set SYSTEMOWL_DOMAIN (e.g. voice.example.com) and ACME_EMAIL in .env, and
+# PUBLIC_BASE_URL=https://<same domain>.
+{
+	email {$ACME_EMAIL}
+}
+
+{$SYSTEMOWL_DOMAIN} {
+	encode gzip
+	header Strict-Transport-Security "max-age=31536000; includeSubDomains"
+	reverse_proxy web:8081 {
+		# Long-lived ConversationRelay WebSockets.
+		transport http {
+			read_timeout 3h
+		}
+	}
 }

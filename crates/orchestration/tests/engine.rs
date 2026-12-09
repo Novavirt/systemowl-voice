@@ -240,6 +240,7 @@ fn agent(tools: &[&str]) -> AgentConfig {
         auto_create_intake_tickets: false,
         verification_required: VerificationLevel::Verified,
         effort: None,
+        transcript_notice: None,
     }
 }
 
@@ -628,4 +629,104 @@ async fn callback_uses_caller_number_not_model_input() {
     let cbs = desk.callbacks.lock().unwrap();
     assert_eq!(cbs.len(), 1);
     assert!(cbs.values().next().unwrap().starts_with("+15555550100:"));
+}
+
+/// Regression (security): codes spoken inside longer sentences must be
+/// intercepted, never forwarded to the model or written to the transcript.
+#[tokio::test]
+async fn verification_codes_inside_sentences_never_reach_model() {
+    for utterance in [
+        "Sure, my code is one two three four five six, thanks",
+        "yeah it's 123456",
+        "ok so 123 456 is what it says",
+        "the code they sent was 1-2-3-4-5-6 I think",
+    ] {
+        let desk = Arc::new(Desk::new());
+        let ai = MockAi::scripted(vec![
+            tool_call("t1", "verify_caller", json!({})),
+            ChatMessage::assistant_text("Please read me the code."),
+            ChatMessage::assistant_text("Thanks, you're verified."),
+        ]);
+        let mut h = start(ai.clone(), desk, ALL, "+15555550100").await;
+        h.say("verify me please").await;
+        let (_, outs) = h.say(utterance).await;
+        let out = h.finish().await;
+        assert_eq!(out.state.verification, VerificationLevel::Verified, "{utterance}");
+        for o in &outs {
+            if let EngineOutput::Transcript { text, .. } = o {
+                assert!(
+                    !text.contains("123456") && !text.contains("one two three") && !text.contains("123 456"),
+                    "transcript leak: {text}"
+                );
+            }
+        }
+        for req in ai.requests() {
+            for m in req.messages {
+                let t = m.text();
+                for leak in ["123456", "one two three", "123 456", "1-2-3", "4 5 6", "four five six"] {
+                    assert!(!t.contains(leak), "model saw {leak:?} in {t:?} (utterance {utterance:?})");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn non_code_content_alongside_a_code_still_reaches_the_model() {
+    let ai = MockAi::scripted(vec![
+        tool_call("t1", "verify_caller", json!({})),
+        ChatMessage::assistant_text("Please read me the code."),
+        ChatMessage::assistant_text("Verified. Let's look at the printer."),
+    ]);
+    let mut h = start(ai.clone(), Arc::new(Desk::new()), ALL, "+15555550100").await;
+    h.say("verify me").await;
+    h.say("123456 and also my printer is jammed again").await;
+    h.finish().await;
+    let last = ai.requests().last().unwrap().messages.iter().map(|m| m.text()).collect::<Vec<_>>().join(" ");
+    assert!(last.contains("printer is jammed"), "{last}");
+    assert!(!last.contains("123456"));
+}
+
+/// Regression: after a code was issued (even once verification ended or the
+/// code expired), code-length digit runs are scrubbed from caller speech.
+#[tokio::test]
+async fn code_like_digits_are_scrubbed_after_a_code_was_issued() {
+    let ai = MockAi::scripted(vec![
+        tool_call("t1", "verify_caller", json!({})),
+        ChatMessage::assistant_text("Please read me the code."),
+        ChatMessage::assistant_text("Verified."),
+        ChatMessage::assistant_text("Okay."),
+    ]);
+    let mut h = start(ai.clone(), Arc::new(Desk::new()), ALL, "+15555550100").await;
+    h.say("verify me").await;
+    h.say("123456").await;
+    h.say("just to confirm the code was one two three four five six right").await;
+    h.finish().await;
+    for req in ai.requests() {
+        for m in req.messages {
+            assert!(!m.text().contains("one two three four five six"), "{}", m.text());
+        }
+    }
+}
+
+#[tokio::test]
+async fn transcript_opt_out_is_honoured_before_the_utterance_is_stored() {
+    let ai = MockAi::scripted(vec![ChatMessage::assistant_text("Understood, I won't keep a transcript.")]);
+    let mut h = start(ai.clone(), Arc::new(Desk::new()), ALL, "+15555550100").await;
+    let (_, outs) = h.say("Please don't record this call, my VPN is down").await;
+    let opt = outs.iter().position(|o| matches!(o, EngineOutput::TranscriptOptOut)).expect("opt-out emitted");
+    let first_caller_line = outs.iter().position(|o| matches!(o, EngineOutput::Transcript { speaker: Speaker::Caller, .. })).unwrap();
+    assert!(opt < first_caller_line, "opt-out must precede storage of the triggering utterance");
+    let out = h.finish().await;
+    assert!(out.state.transcript_opt_out);
+    // The agent is told so it can confirm.
+    assert!(ai.requests()[0].messages.iter().any(|m| m.text().contains("asked not to have this call transcribed")));
+}
+
+#[test]
+fn greeting_includes_transcription_notice() {
+    let mut a = agent(&[]);
+    a.transcript_notice = Some("This call is transcribed. Say \"don't transcribe\" to opt out.".into());
+    let g = a.disclosed_greeting();
+    assert!(g.contains("AI support assistant") && g.contains("transcribed"), "{g}");
 }

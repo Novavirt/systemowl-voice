@@ -29,10 +29,12 @@ pub struct OrgRow {
     #[schema(value_type = Option<String>)]
     pub default_escalation_policy_id: Option<Uuid>,
     pub is_demo: bool,
+    /// Spoken after the AI disclosure when transcripts are stored.
+    pub transcript_notice: String,
     pub created_at: DateTime<Utc>,
 }
 
-const ORG_COLS: &str = "id, name, slug, kind, ticketing_mode, rmm_mode, transcript_retention_days, store_transcripts, recording_enabled, limits, branding, default_schedule_id, default_escalation_policy_id, is_demo, created_at";
+const ORG_COLS: &str = "id, name, slug, kind, ticketing_mode, rmm_mode, transcript_retention_days, store_transcripts, recording_enabled, limits, branding, default_schedule_id, default_escalation_policy_id, is_demo, transcript_notice, created_at";
 
 /// Usage limits configurable per organization (stored in `organizations.limits`).
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -92,6 +94,7 @@ pub struct OrgSettingsUpdate {
     pub rmm_mode: Option<String>,
     pub transcript_retention_days: Option<i32>,
     pub store_transcripts: Option<bool>,
+    pub transcript_notice: Option<String>,
     pub limits: Option<OrgLimits>,
     #[schema(value_type = Option<Object>)]
     pub branding: Option<serde_json::Value>,
@@ -113,6 +116,7 @@ pub async fn update_org(c: &mut Conn, id: Uuid, u: &OrgSettingsUpdate) -> DbResu
             branding = coalesce($8, branding),
             default_schedule_id = coalesce($9, default_schedule_id),
             default_escalation_policy_id = coalesce($10, default_escalation_policy_id),
+            transcript_notice = coalesce($11, transcript_notice),
             updated_at = now()
          WHERE id = $1 RETURNING {ORG_COLS}"
     )))
@@ -126,6 +130,7 @@ pub async fn update_org(c: &mut Conn, id: Uuid, u: &OrgSettingsUpdate) -> DbResu
     .bind(&u.branding)
     .bind(u.default_schedule_id)
     .bind(u.default_escalation_policy_id)
+    .bind(&u.transcript_notice)
     .fetch_one(c)
     .await
     .map_err(DbError::from_sqlx)

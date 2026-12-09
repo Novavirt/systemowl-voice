@@ -89,64 +89,64 @@ fn signature_ok(state: &AppState, token: Option<&str>, url: &str, params: &[(Str
     }
 }
 
-async fn reject_call(state: &AppState, org: Uuid, call: Option<Uuid>, reason: &str, message: &str) -> Response {
-    if let Some(call) = call
-        && let Ok(mut tx) = state.db.tenant_tx(OrgId(org)).await
-    {
-        let _ = calls::set_status(&mut tx, call, "rejected", Some(reason)).await;
-        let _ = calls::add_event(&mut tx, org, call, "rejected", json!({"reason": reason})).await;
-        let _ = tx.commit().await;
-    }
-    xml(twiml::say_and_hangup(message))
+const UNAVAILABLE: &str = "We're sorry, support is temporarily unavailable. Please try again later. Goodbye.";
+
+/// Outcome of call admission.
+enum Admission {
+    Connect { call_id: Uuid, published: Box<agents::PublishedAgent>, org: Box<orgs::OrgRow> },
+    Reject { message: &'static str },
 }
 
-async fn incoming_call(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    let p = form(&body);
-    let (call_sid, from, to) = (param(&p, "CallSid"), param(&p, "From"), param(&p, "To"));
-    if call_sid.is_empty() || to.is_empty() {
-        return (StatusCode::BAD_REQUEST, "missing parameters").into_response();
-    }
-
-    // 1. Route by dialed number (privileged lookup; trusted server-side mapping).
-    let route = match state.db.system_tx("inbound call routing").await {
-        Ok(mut tx) => telephony::route_number(&mut tx, "twilio", to).await.ok().flatten(),
-        Err(_) => None,
-    };
-    let Some(route) = route else {
-        // Validate against the platform token before responding to unknown numbers.
-        let url = format!("{}/twilio/voice", state.cfg.public_base_url);
-        if !signature_ok(&state, state.cfg.twilio_auth_token.as_deref(), &url, &p, &headers) {
-            return forbidden();
-        }
-        tracing::warn!(to = %redact::mask_phone(to), "call to unconfigured number");
-        return xml(twiml::say_and_hangup("This number is not configured for support. Goodbye."));
-    };
-
-    // 2. Authenticate the webhook.
-    let token = auth_token(&state, route.organization_id, route.provider_config_id).await;
-    let url = format!("{}/twilio/voice", state.cfg.public_base_url);
-    if !signature_ok(&state, token.as_deref(), &url, &p, &headers) {
-        tracing::warn!("rejected Twilio webhook with invalid signature");
-        return forbidden();
-    }
-
+/// Admit an inbound call. Runs in a single tenant transaction holding a
+/// per-organization advisory lock, so concurrent webhooks are serialized and
+/// cannot jointly exceed limits. Any database error propagates, and the
+/// caller then fails closed.
+async fn admit(state: &AppState, route: &telephony::Route, call_sid: &str, from: &str, to: &str) -> anyhow::Result<Admission> {
     let org = route.organization_id;
-    let Ok(mut tx) = state.db.tenant_tx(OrgId(org)).await else {
-        return xml(twiml::say_and_hangup("We're sorry, support is temporarily unavailable. Please try again later."));
-    };
-    let Ok(Some(org_row)) = orgs::get_org(&mut tx, org).await else {
-        return xml(twiml::say_and_hangup("We're sorry, support is temporarily unavailable."));
-    };
-    let limits = org_row.limits();
+    let mut tx = state.db.tenant_tx(OrgId(org)).await?;
+    calls::lock_admission(&mut tx, org).await?;
+    let org_row = orgs::get_org(&mut tx, org).await?.ok_or_else(|| anyhow::anyhow!("organization missing"))?;
 
-    // 3. Published agent.
+    // Webhook retry (same CallSid): reuse the existing session; never reopen a
+    // call that was rejected, already connected, or finished.
+    if let Some(existing) = calls::call_ref_by_provider_id(&mut tx, "twilio", call_sid).await? {
+        if existing.status != "ringing" {
+            return Ok(Admission::Reject { message: "This call has already been handled. Goodbye." });
+        }
+        let published = match existing.agent_id {
+            Some(a) => agents::published_version(&mut tx, a, existing.agent_version_id).await?,
+            None => None,
+        };
+        tx.commit().await?;
+        return Ok(match published {
+            Some(p) => Admission::Connect { call_id: existing.id, published: Box::new(p), org: Box::new(org_row) },
+            None => Admission::Reject { message: UNAVAILABLE },
+        });
+    }
+
+    let limits = org_row.limits();
     let published = match route.agent_id {
-        Some(a) => agents::published(&mut tx, a).await.ok().flatten().filter(|p| p.enabled),
+        Some(a) => agents::published(&mut tx, a).await?.filter(|p| p.enabled),
         None => None,
     };
+    // Limit checks: errors propagate (fail closed); never default to zero.
+    let active = calls::active_call_count(&mut tx).await?;
+    let recent = calls::recent_calls_from(&mut tx, from).await?;
+    let (tokens_today, spend_today) = usage::today_totals(&mut tx).await?;
 
-    // 4. Create the call session (idempotent on CallSid for webhook retries).
-    let call_id = match calls::create_call(
+    let rejection: Option<(&str, &'static str)> = if published.is_none() {
+        Some(("no_published_agent", "This support line is not available right now. Please try again later."))
+    } else if active >= i64::from(limits.max_concurrent_calls) {
+        Some(("concurrency_limit", "All of our lines are busy. Please try again in a few minutes."))
+    } else if recent >= i64::from(limits.max_calls_per_caller_per_hour) {
+        Some(("caller_rate_limit", "We've received several calls from this number recently. Please try again later."))
+    } else if tokens_today >= limits.max_daily_ai_tokens as f64 || spend_today >= limits.max_daily_estimated_spend_usd {
+        Some(("daily_usage_limit", "Our automated assistant is unavailable right now. Please contact support by email or try again later."))
+    } else {
+        None
+    };
+
+    let call_id = calls::create_call(
         &mut tx,
         &calls::NewCall {
             id: Uuid::now_v7(),
@@ -158,74 +158,75 @@ async fn incoming_call(State(state): State<AppState>, headers: HeaderMap, body: 
             provider_call_id: call_sid,
             from,
             to,
-            status: "ringing",
+            status: if rejection.is_some() { "rejected" } else { "ringing" },
         },
     )
-    .await
-    {
-        Ok(id) => id,
+    .await?;
+    if let Some((reason, message)) = rejection {
+        calls::set_status(&mut tx, call_id, "rejected", Some(reason)).await?;
+        calls::add_event(&mut tx, org, call_id, "rejected", json!({"reason": reason})).await?;
+        tx.commit().await?;
+        return Ok(Admission::Reject { message });
+    }
+    tx.commit().await?;
+    Ok(Admission::Connect { call_id, published: Box::new(published.expect("checked above")), org: Box::new(org_row) })
+}
+
+async fn incoming_call(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let p = form(&body);
+    let (call_sid, from, to) = (param(&p, "CallSid"), param(&p, "From"), param(&p, "To"));
+    if call_sid.is_empty() || to.is_empty() {
+        return (StatusCode::BAD_REQUEST, "missing parameters").into_response();
+    }
+
+    // 1. Route by dialed number (privileged, read-only lookup of a trusted mapping).
+    let route = match state.db.system_tx("inbound call routing").await {
+        Ok(mut tx) => telephony::route_number(&mut tx, "twilio", to).await,
+        Err(e) => Err(e),
+    };
+    let route = match route {
+        Ok(r) => r,
         Err(e) => {
-            tracing::error!(error = %e, "failed to create call session");
-            return xml(twiml::say_and_hangup("We're sorry, support is temporarily unavailable."));
+            tracing::error!(error = %e, "inbound routing failed; failing closed");
+            return xml(twiml::say_and_hangup(UNAVAILABLE));
+        }
+    };
+    let url = format!("{}/twilio/voice", state.cfg.public_base_url);
+    let Some(route) = route else {
+        // Validate against the platform token before responding to unknown numbers.
+        if !signature_ok(&state, state.cfg.twilio_auth_token.as_deref(), &url, &p, &headers) {
+            return forbidden();
+        }
+        tracing::warn!(to = %redact::mask_phone(to), "call to unconfigured number");
+        return xml(twiml::say_and_hangup("This number is not configured for support. Goodbye."));
+    };
+
+    // 2. Authenticate the webhook with the token of the account that owns the number.
+    let token = auth_token(&state, route.organization_id, route.provider_config_id).await;
+    if !signature_ok(&state, token.as_deref(), &url, &p, &headers) {
+        tracing::warn!("rejected Twilio webhook with invalid signature");
+        return forbidden();
+    }
+
+    // 3. Atomic admission (limits enforced under a per-org lock; fail closed).
+    let (call_id, published, org_row) = match admit(&state, &route, call_sid, from, to).await {
+        Ok(Admission::Connect { call_id, published, org }) => (call_id, published, org),
+        Ok(Admission::Reject { message }) => return xml(twiml::say_and_hangup(message)),
+        Err(e) => {
+            tracing::error!(error = %e, "call admission failed; failing closed");
+            return xml(twiml::say_and_hangup(UNAVAILABLE));
         }
     };
 
-    // 5. Abuse and spend limits (public numbers are reachable by anyone).
-    let active = calls::active_call_count(&mut tx).await.unwrap_or(0);
-    let recent = calls::recent_calls_from(&mut tx, from).await.unwrap_or(0);
-    let (tokens_today, spend_today) = usage::today_totals(&mut tx).await.unwrap_or((0.0, 0.0));
-    let _ = tx.commit().await;
-
-    let Some(published) = published else {
-        return reject_call(
-            &state,
-            org,
-            Some(call_id),
-            "no_published_agent",
-            "This support line is not available right now. Please try again later.",
-        )
-        .await;
-    };
-    if active > i64::from(limits.max_concurrent_calls) {
-        return reject_call(
-            &state,
-            org,
-            Some(call_id),
-            "concurrency_limit",
-            "All of our lines are busy. Please try again in a few minutes.",
-        )
-        .await;
-    }
-    if recent > i64::from(limits.max_calls_per_caller_per_hour) {
-        return reject_call(
-            &state,
-            org,
-            Some(call_id),
-            "caller_rate_limit",
-            "We've received several calls from this number recently. Please try again later.",
-        )
-        .await;
-    }
-    if tokens_today >= limits.max_daily_ai_tokens as f64 || spend_today >= limits.max_daily_estimated_spend_usd {
-        return reject_call(
-            &state,
-            org,
-            Some(call_id),
-            "daily_usage_limit",
-            "Our automated assistant is unavailable right now. Please contact support by email or try again later.",
-        )
-        .await;
-    }
-
     let settings = &published.settings;
-    let agent_cfg = agent_config(&state, &org_row.name, &published);
+    let agent_cfg = agent_config(&state, &org_row, &published);
     let ws = format!("{}/twilio/relay?call={call_id}", state.cfg.public_ws_base());
     let action = format!("{}/twilio/connect-action?call={call_id}", state.cfg.public_base_url);
     xml(ConversationRelayConfig {
         url: ws,
         action_url: Some(action),
         welcome_greeting: Some(agent_cfg.disclosed_greeting()),
-        // Disclosure must be heard; the caller can interrupt later responses.
+        // Disclosures must be heard in full; the caller can interrupt later responses.
         welcome_greeting_interruptible: Some("none".into()),
         language: Some(settings.language.clone()),
         tts_provider: settings.tts_provider.clone(),
@@ -237,8 +238,9 @@ async fn incoming_call(State(state): State<AppState>, headers: HeaderMap, body: 
     .to_twiml())
 }
 
-pub fn agent_config(state: &AppState, org_name: &str, p: &agents::PublishedAgent) -> AgentConfig {
+pub fn agent_config(state: &AppState, org: &orgs::OrgRow, p: &agents::PublishedAgent) -> AgentConfig {
     let s = &p.settings;
+    let org_name = org.name.as_str();
     AgentConfig {
         agent_id: AgentId(p.agent_id),
         version_id: AgentVersionId(p.version_id),
@@ -259,6 +261,7 @@ pub fn agent_config(state: &AppState, org_name: &str, p: &agents::PublishedAgent
         auto_create_intake_tickets: s.auto_create_intake_tickets,
         verification_required: s.verification_required,
         effort: s.effort.clone(),
+        transcript_notice: org.store_transcripts.then(|| org.transcript_notice.clone()),
     }
 }
 
@@ -274,7 +277,9 @@ async fn relay(State(state): State<AppState>, Query(q): Query<CallQuery>, header
         Ok(mut tx) => calls::call_ref(&mut tx, q.call).await.ok().flatten(),
         Err(_) => None,
     };
-    let Some(call) = call else { return (StatusCode::NOT_FOUND, "unknown call").into_response() };
+    // Unknown, foreign, and badly signed requests all get the same response
+    // (no oracle for valid call IDs).
+    let Some(call) = call else { return forbidden() };
     let provider_cfg = match state.db.tenant_tx(OrgId(call.organization_id)).await {
         Ok(mut tx) => match call.telephone_number_id {
             Some(n) => telephony::list_numbers(&mut tx)
@@ -292,8 +297,10 @@ async fn relay(State(state): State<AppState>, Query(q): Query<CallQuery>, header
         tracing::warn!("rejected ConversationRelay WebSocket with invalid signature");
         return forbidden();
     }
-    if !matches!(call.status.as_str(), "ringing" | "in_progress") {
-        return (StatusCode::GONE, "call is not active").into_response();
+    // Only a freshly admitted call may open its (single) relay connection; the
+    // atomic claim in `run_relay` closes the remaining race.
+    if call.status != "ringing" {
+        return forbidden();
     }
     ws.max_message_size(64 * 1024).on_upgrade(move |socket| async move {
         if let Err(e) = run_relay(state, call, socket).await {
@@ -326,17 +333,24 @@ async fn run_relay(state: AppState, call: calls::CallRef, socket: WebSocket) -> 
     }
 
     let mut tx = state.db.tenant_tx(org).await?;
-    calls::mark_connected(&mut tx, call.id, &setup.session_id).await?;
+    // Single-use claim: a replayed or duplicate WebSocket for the same call is refused.
+    if !calls::claim_relay(&mut tx, call.id, &setup.session_id).await? {
+        tracing::warn!("relay claim refused (duplicate, replayed, stale, or terminal call); closing");
+        drop(tx);
+        let _ = sink.close().await;
+        return Ok(());
+    }
     let org_row = orgs::get_org(&mut tx, org.0).await?.ok_or_else(|| anyhow::anyhow!("org missing"))?;
+    // Use exactly the agent version recorded at admission.
     let published = match call.agent_id {
-        Some(a) => agents::published(&mut tx, a).await?,
+        Some(a) => agents::published_version(&mut tx, a, call.agent_version_id).await?,
         None => None,
     }
     .ok_or_else(|| anyhow::anyhow!("no published agent"))?;
     calls::add_event(&mut tx, org.0, call.id, "relay_connected", json!({"session": setup.session_id})).await?;
     tx.commit().await?;
 
-    let agent_cfg = agent_config(&state, &org_row.name, &published);
+    let agent_cfg = agent_config(&state, &org_row, &published);
     let ai = match provider_for(&state, org, &agent_cfg.ai_provider).await {
         Ok(ai) => ai,
         Err(e) => {
@@ -372,6 +386,7 @@ async fn run_relay(state: AppState, call: calls::CallRef, socket: WebSocket) -> 
     let provider_name = ai.name().to_string();
     let writer = tokio::spawn(async move {
         let mut seq: i32 = 0;
+        let mut opted_out = false;
         while let Some(o) = out_rx.recv().await {
             match o {
                 EngineOutput::Speak { text, last } => {
@@ -379,8 +394,19 @@ async fn run_relay(state: AppState, call: calls::CallRef, socket: WebSocket) -> 
                         break;
                     }
                 }
+                EngineOutput::TranscriptOptOut => {
+                    opted_out = true;
+                    if let Ok(mut tx) = writer_state.db.tenant_tx(org).await {
+                        let deleted = calls::opt_out_transcript(&mut tx, call_id).await.unwrap_or(0);
+                        let _ = calls::add_event(&mut tx, org.0, call_id, "transcript_opt_out", json!({"lines_deleted": deleted})).await;
+                        let _ = tx.commit().await;
+                    }
+                }
                 EngineOutput::Transcript { speaker, text, interrupted } => {
-                    if store_transcripts && let Ok(mut tx) = writer_state.db.tenant_tx(org).await {
+                    if store_transcripts
+                        && !opted_out
+                        && let Ok(mut tx) = writer_state.db.tenant_tx(org).await
+                    {
                         seq += 1;
                         let sp = match speaker {
                             Speaker::Caller => "caller",
@@ -596,6 +622,10 @@ async fn connect_action(State(state): State<AppState>, Query(q): Query<CallQuery
     if session_status == "completed" {
         return xml(twiml::empty_response());
     }
+    // Replayed or late callback for a finished call: never re-run transfers.
+    if calls::is_terminal(&call.status) {
+        return xml(r#"<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>"#.into());
+    }
 
     let end = load_end(&state, org, call.id).await;
     match end {
@@ -717,14 +747,9 @@ async fn fallback_transfer_attempt(state: &AppState, org: OrgId, call: &calls::C
 
 async fn transfer_failed(state: &AppState, org: OrgId, call: Uuid) -> Response {
     let mut logged = false;
+    // Tenant-scoped lookup (RLS): no privileged transaction needed here.
     if let Ok(mut tx) = state.db.tenant_tx(org).await
-        && let Ok(Some(c)) = {
-            let mut stx = state.db.system_tx("callback fallback lookup").await;
-            match stx.as_mut() {
-                Ok(s) => calls::call_ref(s, call).await,
-                Err(_) => Ok(None),
-            }
-        }
+        && let Ok(Some(c)) = calls::call_ref(&mut tx, call).await
     {
         logged = tickets::create_callback(
             &mut tx,
@@ -758,9 +783,17 @@ async fn status_callback(State(state): State<AppState>, headers: HeaderMap, body
         Ok(mut tx) => calls::call_ref_by_provider_id(&mut tx, "twilio", sid).await.ok().flatten(),
         Err(_) => None,
     };
-    let Some(call) = call else { return StatusCode::NO_CONTENT.into_response() };
-    let Some((_, token)) = load_call_for_callback(&state, call.id).await else { return forbidden() };
     let url = format!("{}/twilio/status", state.cfg.public_base_url);
+    let Some(call) = call else {
+        // Unknown CallSid: same response as a bad signature unless it is
+        // validly signed by the platform account (no existence oracle).
+        return if signature_ok(&state, state.cfg.twilio_auth_token.as_deref(), &url, &p, &headers) {
+            StatusCode::NO_CONTENT.into_response()
+        } else {
+            forbidden()
+        };
+    };
+    let Some((_, token)) = load_call_for_callback(&state, call.id).await else { return forbidden() };
     if !signature_ok(&state, token.as_deref(), &url, &p, &headers) {
         return forbidden();
     }
@@ -770,8 +803,9 @@ async fn status_callback(State(state): State<AppState>, headers: HeaderMap, body
         let org = OrgId(call.organization_id);
         if let Ok(mut tx) = state.db.tenant_tx(org).await {
             let final_status = if status == "completed" { None } else { Some("failed") };
-            let _ = calls::mark_ended(&mut tx, call.id, final_status, duration).await;
-            if let Some(d) = duration {
+            // Usage is recorded only on the first (non-duplicate) end event.
+            let first = calls::mark_ended(&mut tx, call.id, final_status, duration).await.unwrap_or(false);
+            if first && let Some(d) = duration {
                 let _ = usage::record(&mut tx, org.0, Some(call.id), "call_seconds", f64::from(d), "twilio", "conversationrelay").await;
             }
             let _ = tx.commit().await;

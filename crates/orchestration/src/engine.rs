@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use systemowl_domain::ai::*;
 use systemowl_domain::redact::redact_text;
-use systemowl_domain::verification::normalize_spoken_code;
+use systemowl_domain::verification::{extract_code, scrub_digit_runs};
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -66,6 +66,9 @@ pub enum EngineOutput {
         interrupted: bool,
     },
     Usage(Usage),
+    /// The caller opted out of transcript retention: stop storing transcript
+    /// lines for this call and delete any already stored.
+    TranscriptOptOut,
     /// End the AI session (hang up, transfer, …).
     End(SessionEnd),
 }
@@ -218,7 +221,7 @@ impl Engine {
                             if submit || dtmf_buffer.len() >= DTMF_CODE_LENGTH {
                                 let code = std::mem::take(&mut dtmf_buffer);
                                 Self::cancel(&mut current).await;
-                                if !code.is_empty() && self.accept_code(&code).await {
+                                if !code.is_empty() && self.accept_code(&code, None).await {
                                     current = Some(self.spawn_turn());
                                 }
                             }
@@ -258,32 +261,49 @@ impl Engine {
         if text.is_empty() {
             return false;
         }
-        {
+        let (awaiting, code_issued, opted_out) = {
             let inner = self.inner.lock().await;
-            if inner.call.awaiting_verification_code
-                && let Some(code) = normalize_spoken_code(text)
-                && (4..=10).contains(&code.len())
-            {
-                drop(inner);
-                return self.accept_code(&code).await;
-            }
+            (inner.call.awaiting_verification_code, inner.call.verification_attempts > 0, inner.call.transcript_opt_out)
+        };
+        // Transcript consent: a deterministic opt-out, honoured before this
+        // utterance is stored.
+        if !opted_out && is_transcript_opt_out(text) {
+            let mut inner = self.inner.lock().await;
+            inner.call.transcript_opt_out = true;
+            let _ = self.out.send(EngineOutput::TranscriptOptOut).await;
+            push_user(
+                &mut inner.history,
+                "[System: the caller asked not to have this call transcribed. Transcript storage has been stopped and prior lines deleted. Confirm this briefly.]".into(),
+            );
         }
+        // Verification codes are intercepted *anywhere* in the utterance and
+        // never reach the model or transcript.
+        if awaiting && let Some((code, remainder)) = extract_code(text, 4, 10) {
+            return self.accept_code(&code, Some(remainder)).await;
+        }
+        // Defense in depth: once a code has been issued on this call, scrub
+        // code-length digit runs from anything the caller says.
+        let text = if code_issued { scrub_digit_runs(text, DTMF_CODE_LENGTH) } else { text.to_string() };
         let mut inner = self.inner.lock().await;
         inner.call.caller_turn += 1;
-        let redacted = redact_text(text);
+        let redacted = redact_text(&text);
         let _ = self.out.send(EngineOutput::Transcript { speaker: Speaker::Caller, text: redacted.clone(), interrupted: false }).await;
         push_user(&mut inner.history, redacted);
         true
     }
 
-    async fn accept_code(&self, code: &str) -> bool {
+    async fn accept_code(&self, code: &str, remainder: Option<String>) -> bool {
         let digits: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
         let mut inner = self.inner.lock().await;
         inner.call.caller_turn += 1;
-        let _ = self
-            .out
-            .send(EngineOutput::Transcript { speaker: Speaker::Caller, text: "[verification code redacted]".into(), interrupted: false })
-            .await;
+        let remainder = remainder
+            .map(|r| redact_text(&scrub_digit_runs(r.trim(), 4)))
+            .filter(|r| r.split_whitespace().filter(|w| w.chars().any(char::is_alphabetic)).count() >= 3);
+        let shown = match &remainder {
+            Some(r) => format!("[verification code redacted] {r}"),
+            None => "[verification code redacted]".into(),
+        };
+        let _ = self.out.send(EngineOutput::Transcript { speaker: Speaker::Caller, text: shown, interrupted: false }).await;
         let result = tools::check_code(&mut inner.call, self.desk.as_ref(), &digits).await;
         let note = match result {
             CodeCheck::Valid => "[System: the caller entered the correct verification code. The caller is now VERIFIED.]",
@@ -296,6 +316,9 @@ impl Engine {
         };
         let _ = self.out.send(EngineOutput::Transcript { speaker: Speaker::System, text: note.into(), interrupted: false }).await;
         push_user(&mut inner.history, note.to_string());
+        if let Some(r) = remainder {
+            push_user(&mut inner.history, format!("[Caller also said:] {r}"));
+        }
         true
     }
 
@@ -489,6 +512,27 @@ impl Engine {
         let i = self.inner.lock().await;
         (i.call.clone(), i.history.clone())
     }
+}
+
+/// Deterministic detection of a request not to transcribe or record the call.
+pub fn is_transcript_opt_out(text: &str) -> bool {
+    let t = text.to_lowercase().replace('\u{2019}', "'");
+    const PHRASES: &[&str] = &[
+        "don't record",
+        "do not record",
+        "don't transcribe",
+        "do not transcribe",
+        "stop recording",
+        "stop transcribing",
+        "no transcript",
+        "don't want this recorded",
+        "don't want this transcribed",
+        "not be recorded",
+        "not be transcribed",
+        "don't keep a transcript",
+        "delete the transcript",
+    ];
+    PHRASES.iter().any(|p| t.contains(p))
 }
 
 /// Append caller text, merging with a trailing user text message to keep roles alternating.

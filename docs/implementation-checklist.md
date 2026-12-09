@@ -7,28 +7,28 @@ Legend:
 - ⛔ **Blocked**: needs credentials or documentation we don't have.
 - ⏭ **Deferred**: intentionally out of scope for v0.1.0.
 
-Last updated: 2026-12-09.
+Last updated: 2026-12-09 (production-hardening pass). Live-integration test plan: [`live-smoke-test-checklist.md`](live-smoke-test-checklist.md), **not yet executed**.
 
 ## Vertical slices
 | Item | Status | Evidence |
 |---|---|---|
 | Slice 1: incoming call → ConversationRelay WS → AI → streamed speech → completed session | ✅ | `crates/server/tests/slices.rs::slice_1_*` (real HTTP and WS, mock AI) |
 | Slice 2: caller ID → authorized tool → local ticket → spoken confirmation | ✅ | `slices.rs::slice_2_*` |
-| Live Twilio call with a real number | 🟡 | The protocol follows the official docs, and a simulated call through the call simulator works. A live call has **not** been made yet because no Twilio credentials were available during development. |
-| Live Claude conversation | 🟡 | Wire format unit-tested. The live smoke test is opt-in (`live_streaming_smoke`) and hasn't been run, since no key was provided. |
+| Live Twilio call with a real number | ⏳ Not yet run | The protocol follows the official docs, and a simulated call through the call simulator works. A live call has **not** been made yet because no Twilio credentials were available during development. |
+| Live Claude conversation | ⏳ Not yet run | Wire format unit-tested. The live smoke test is opt-in (`live_streaming_smoke`) and hasn't been run, since no key was provided. |
 
 ## Platform
 | Area | Status | Notes |
 |---|---|---|
 | Cargo workspace, modular monolith | ✅ | ADR 0001 |
-| PostgreSQL schema (44 tables) + migrations | ✅ | `migrations/0001_initial.sql` |
+| PostgreSQL schema (44 tables) + migrations | ✅ | `0001_initial.sql`, `0002_hardening.sql` (transcript consent, recording constraint, terminal-state trigger, relay claim) |
 | Tenant isolation: forced RLS, composite FKs, fail-closed | ✅ | `crates/database/tests/tenancy.rs` |
 | Privileged paths (`system_tx`) reviewed and logged | 🟢 | Inbound routing, relay auth, Twilio callbacks, retention |
 | Refuse to start in production if the DB role bypasses RLS | 🟢 | `main.rs` |
 | Health and readiness endpoints | ✅ | `/healthz`, `/readyz` |
 | OpenAPI document | ✅ | `/api/openapi.json`. Schemas derived, operations listed and tested for ref integrity |
 | Structured JSON logging | 🟢 | `LOG_JSON` |
-| Docker image + Compose (backend, frontend, Postgres/pgvector, Redis) | 🟢 | Built locally. Compose not yet run end to end on a VPS |
+| Docker image + Compose (backend, frontend, Postgres/pgvector, Redis) | 🟢 | Hardened (read-only rootfs, dropped caps, limits, health checks, Redis auth, unprivileged nginx, TLS and backup profiles). Smoke-tested locally. Not yet run on a VPS |
 | CI (fmt, clippy, tests with Postgres, web checks, audits, docker) | 🟢 | `.github/workflows/ci.yml`. Not yet executed on GitHub (repo not published) |
 
 ## Authentication and authorization
@@ -53,6 +53,9 @@ Last updated: 2026-12-09.
 | TwiML generation (escaping) | ✅ | |
 | ConversationRelay messages (setup/prompt/interrupt/dtmf/info/error; text/play/sendDigits/end) | ✅ | |
 | `setup.callSid` bound to the authenticated webhook | ✅ | |
+| Atomic call admission under a per-org lock; fail-closed limits | ✅ | `tests/hardening.rs` |
+| Webhook retry idempotency; single-use relay claim; stale-call refusal; terminal-state immutability | ✅ | `tests/hardening.rs` |
+| Agent version pinned at admission | 🟢 | `agents::published_version` |
 | Multiple Twilio accounts per org (per-number provider config) | 🟢 | Token looked up per number. Not tested with real subaccounts |
 | Human transfer (`end` → `<Dial>`), failover across destinations, callback fallback | ✅ | `tests/api.rs::transfer_*` |
 | Status callback (final duration, usage) | 🟢 | |
@@ -67,7 +70,8 @@ Last updated: 2026-12-09.
 | Provider trait (streaming, tools, usage, cancellation, retries, timeouts, capabilities) | ✅ | |
 | Anthropic Claude (raw HTTP + SSE, thinking blocks preserved, server-side refusal fallbacks) | 🟡 | Unit-tested against recorded event shapes; live untested |
 | Mock provider | ✅ | |
-| Per-org BYOK keys (encrypted) | 🟢 | |
+| Per-org BYOK keys (encrypted) | ✅ | Platform key never sent to custom endpoints |
+| Custom endpoints: allowlist, DNS validation, IP pinning, no redirects | ✅ | `outbound.rs`, `tests/hardening.rs`, redirect test |
 | OpenAI provider | ⏭ | Deferred per spec ("one provider end to end first") |
 | Structured outputs | 🟡 | Summaries use JSON-in-text parsing with deterministic fallback |
 
@@ -89,7 +93,7 @@ Last updated: 2026-12-09.
 |---|---|
 | Caller ID → Recognized only | ✅ |
 | Email OTP to the *registered* address; hashed, expiring, attempt-limited, single use | ✅ |
-| Spoken or keypad codes intercepted before the model; redacted transcript | ✅ |
+| Spoken or keypad codes intercepted before the model, including codes inside sentences; post-issue digit scrubbing; redacted transcript | ✅ |
 | Rate limits per contact | ✅ |
 | Elevated verification | ⏭ (level reserved) |
 
@@ -125,6 +129,8 @@ Last updated: 2026-12-09.
 |---|---|---|
 | Call records, events, transcripts (redacted), summaries, tool executions | ✅ | |
 | Transcript retention (automatic), deletion, restricted and audited access | 🟢 | Hourly job |
+| Transcription notice in greeting; caller voice opt-out (deletes stored lines, blocks new ones) | ✅ | `tests/hardening.rs`, `engine.rs` |
+| Audio recording | ⏭ | Not implemented. A DB constraint keeps it disabled |
 | Usage metrics with estimated costs; limits on concurrency, per-caller rate, daily tokens and spend | 🟢 | Limits enforced at call start |
 | Audit logging | ✅ | |
 
@@ -138,3 +144,19 @@ Last updated: 2026-12-09.
 
 ## Known security items to review before production
 See [`docs/security-model.md`](security-model.md#open-items).
+
+## Last verification run (2026-12-09, local, after the hardening pass)
+Database-backed tests ran against PostgreSQL 17 + pgvector as a
+non-superuser role (`TEST_DATABASE_URL` set), so none were skipped.
+
+| Suite | Result |
+|---|---|
+| `cargo fmt --check`, `cargo clippy -D warnings` | Clean |
+| Rust: 13 test binaries | **129 passed, 0 failed, 1 ignored** (`live_streaming_smoke`, opt-in live Anthropic test, not run) |
+| — domain 31 · twilio 10 · anthropic 7 · mock 2 · database unit 7 · tenancy 11 · superops 1 · orchestration unit 5 · engine 20 · server unit 9 · api 7 · hardening 15 · slices 4 | |
+| Web: typecheck, lint, build | Clean |
+| Web: vitest | 9 passed |
+| `npm audit --omit=dev` | 0 vulnerabilities |
+| `cargo audit` | Not run locally (not installed); runs in CI (`rustsec/audit-check`) |
+| Hardened Compose smoke test (local Docker) | All services healthy; `/readyz` 200 through nginx; unsigned webhook 403; backup dump created (mode 600); app read-only, non-root, `cap_drop=ALL`; nginx uid 101 |
+| Live Twilio and Anthropic | **Not run.** See `live-smoke-test-checklist.md` |

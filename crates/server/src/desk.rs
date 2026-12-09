@@ -62,6 +62,9 @@ impl ServiceDesk for DbDesk {
             return Err(DeskError::RateLimited);
         }
         let mut tx = self.state.db.tenant_tx(org).await.map_err(internal)?;
+        if !calls::lock_contact(&mut tx, contact.0).await.map_err(internal)? {
+            return Err(DeskError::NotAvailable);
+        }
         if calls::recent_challenges(&mut tx, contact.0).await.map_err(internal)? >= self.verification.max_challenges_per_hour {
             return Err(DeskError::RateLimited);
         }

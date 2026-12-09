@@ -45,6 +45,9 @@ pub struct Config {
     pub demo_seed: bool,
     /// Twilio number (E.164) to attach to the demo tenant when seeding.
     pub demo_phone_number: Option<String>,
+    /// Hosts that organizations may configure as custom provider endpoints.
+    /// Empty (the default) disables custom endpoints entirely.
+    pub outbound_endpoint_allowlist: Vec<String>,
 }
 
 impl std::fmt::Debug for Config {
@@ -142,6 +145,9 @@ impl Config {
             trust_proxy: flag("TRUST_PROXY", false),
             demo_seed: flag("DEMO_SEED", false),
             demo_phone_number: var("DEMO_PHONE_NUMBER"),
+            outbound_endpoint_allowlist: var("OUTBOUND_ENDPOINT_ALLOWLIST")
+                .map(|v| v.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect())
+                .unwrap_or_default(),
         })
     }
 
@@ -188,6 +194,7 @@ impl Config {
             trust_proxy: false,
             demo_seed: false,
             demo_phone_number: None,
+            outbound_endpoint_allowlist: vec![],
         }
     }
 }

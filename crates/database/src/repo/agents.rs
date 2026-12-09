@@ -150,3 +150,26 @@ pub async fn published(c: &mut Conn, agent: Uuid) -> DbResult<Option<PublishedAg
         settings: serde_json::from_value(cfg).unwrap_or_default(),
     }))
 }
+
+/// The exact version recorded for a call at admission (falls back to the
+/// current live version only when no version was recorded). Guarantees a
+/// call uses one consistent configuration even if a new version is
+/// published mid-call.
+pub async fn published_version(c: &mut Conn, agent: Uuid, version: Option<Uuid>) -> DbResult<Option<PublishedAgent>> {
+    let Some(version) = version else { return published(c, agent).await };
+    let row: Option<(Uuid, Uuid, String, bool, serde_json::Value)> = sqlx::query_as(
+        "SELECT a.id, v.id, a.name, a.enabled, v.config FROM voice_agents a
+         JOIN voice_agent_versions v ON v.agent_id = a.id WHERE a.id = $1 AND v.id = $2",
+    )
+    .bind(agent)
+    .bind(version)
+    .fetch_optional(c)
+    .await?;
+    Ok(row.map(|(agent_id, version_id, name, enabled, cfg)| PublishedAgent {
+        agent_id,
+        version_id,
+        name,
+        enabled,
+        settings: serde_json::from_value(cfg).unwrap_or_default(),
+    }))
+}

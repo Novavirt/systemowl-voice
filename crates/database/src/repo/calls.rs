@@ -84,17 +84,6 @@ pub async fn call_ref_by_provider_id(c: &mut Conn, provider: &str, provider_call
     .await?)
 }
 
-pub async fn mark_connected(c: &mut Conn, id: Uuid, session_id: &str) -> DbResult<()> {
-    sqlx::query(
-        "UPDATE call_sessions SET status = 'in_progress', provider_session_id = $2, connected_at = coalesce(connected_at, now()) WHERE id = $1",
-    )
-    .bind(id)
-    .bind(session_id)
-    .execute(c)
-    .await?;
-    Ok(())
-}
-
 pub struct CallCompletion<'a> {
     pub status: &'a str,
     pub outcome: &'a str,
@@ -136,20 +125,22 @@ pub async fn complete_ai_session(c: &mut Conn, id: Uuid, d: &CallCompletion<'_>)
     Ok(())
 }
 
-/// Final telephony status (from the provider's status callback).
-pub async fn mark_ended(c: &mut Conn, id: Uuid, status: Option<&str>, duration: Option<i32>) -> DbResult<()> {
-    sqlx::query(
-        "UPDATE call_sessions SET ended_at = coalesce(ended_at, now()),
+/// Final telephony status (from the provider's status callback). Returns
+/// `true` only the first time (duplicate or replayed callbacks are no-ops).
+pub async fn mark_ended(c: &mut Conn, id: Uuid, status: Option<&str>, duration: Option<i32>) -> DbResult<bool> {
+    Ok(sqlx::query(
+        "UPDATE call_sessions SET ended_at = now(),
             duration_seconds = coalesce($3, duration_seconds, extract(epoch FROM (now() - started_at))::int),
             status = CASE WHEN status IN ('ringing', 'in_progress') THEN coalesce($2, 'completed') ELSE status END
-         WHERE id = $1",
+         WHERE id = $1 AND ended_at IS NULL",
     )
     .bind(id)
     .bind(status)
     .bind(duration)
     .execute(c)
-    .await?;
-    Ok(())
+    .await?
+    .rows_affected()
+        == 1)
 }
 
 pub async fn set_status(c: &mut Conn, id: Uuid, status: &str, outcome: Option<&str>) -> DbResult<()> {
@@ -408,13 +399,50 @@ pub async fn delete_transcript(c: &mut Conn, call: Uuid) -> DbResult<u64> {
     Ok(sqlx::query("DELETE FROM call_transcripts WHERE call_session_id = $1").bind(call).execute(c).await?.rows_affected())
 }
 
-/// Count calls currently in progress for an org (concurrency limit).
+/// Serialize call admission for one organization for the rest of the
+/// transaction, so concurrent webhooks cannot all pass the limit checks.
+pub async fn lock_admission(c: &mut Conn, org: Uuid) -> DbResult<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('systemowl:admission:' || $1::text, 0))").bind(org).execute(c).await?;
+    Ok(())
+}
+
+/// Calls occupying capacity: connected calls (bounded by the 2 h maximum call
+/// length) plus calls that were admitted in the last 2 minutes and are still
+/// waiting for their relay connection.
 pub async fn active_call_count(c: &mut Conn) -> DbResult<i64> {
     Ok(sqlx::query_scalar(
-        "SELECT count(*) FROM call_sessions WHERE status IN ('ringing', 'in_progress') AND started_at > now() - interval '2 hours'",
+        "SELECT count(*) FROM call_sessions
+         WHERE (status = 'in_progress' AND started_at > now() - interval '3 hours')
+            OR (status = 'ringing' AND started_at > now() - interval '2 minutes')",
     )
     .fetch_one(c)
     .await?)
+}
+
+/// Atomically claim the single ConversationRelay connection for a call.
+/// Fails if the call is not freshly admitted, was already claimed (replay or
+/// duplicate socket), or is terminal.
+pub async fn claim_relay(c: &mut Conn, id: Uuid, session_id: &str) -> DbResult<bool> {
+    Ok(sqlx::query(
+        "UPDATE call_sessions SET status = 'in_progress', provider_session_id = $2, connected_at = now(), relay_claimed_at = now()
+         WHERE id = $1 AND status = 'ringing' AND relay_claimed_at IS NULL AND started_at > now() - interval '10 minutes'",
+    )
+    .bind(id)
+    .bind(session_id)
+    .execute(c)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// Record a caller's transcript opt-out and delete stored transcript lines.
+pub async fn opt_out_transcript(c: &mut Conn, id: Uuid) -> DbResult<u64> {
+    sqlx::query("UPDATE call_sessions SET transcript_opt_out = true WHERE id = $1").bind(id).execute(&mut *c).await?;
+    Ok(sqlx::query("DELETE FROM call_transcripts WHERE call_session_id = $1").bind(id).execute(c).await?.rows_affected())
+}
+
+pub fn is_terminal(status: &str) -> bool {
+    matches!(status, "completed" | "transferred" | "failed" | "rejected")
 }
 
 /// Calls from one caller number in the last hour (per-caller limit).
@@ -428,6 +456,12 @@ pub async fn recent_calls_from(c: &mut Conn, from: &str) -> DbResult<i64> {
 // ---------------------------------------------------------------------------
 // Caller verification challenges
 // ---------------------------------------------------------------------------
+
+/// Lock a contact row for the rest of the transaction so concurrent
+/// verification requests are serialized (limits can't be raced).
+pub async fn lock_contact(c: &mut Conn, contact: Uuid) -> DbResult<bool> {
+    Ok(sqlx::query("SELECT 1 FROM contacts WHERE id = $1 FOR UPDATE").bind(contact).fetch_optional(c).await?.is_some())
+}
 
 /// Number of challenges issued for a contact in the last hour.
 pub async fn recent_challenges(c: &mut Conn, contact: Uuid) -> DbResult<i64> {

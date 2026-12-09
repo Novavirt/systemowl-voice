@@ -62,10 +62,35 @@ fn check_agent(a: &AgentInput) -> ApiResult<()> {
     Ok(())
 }
 
+/// Settings reference schedules, policies, and knowledge bases by ID inside
+/// JSON (no foreign keys), so verify each ID is visible in this tenant.
+async fn check_agent_refs(tx: &mut systemowl_database::Tx, a: &AgentInput) -> ApiResult<()> {
+    use systemowl_database::sqlx;
+    let st = &a.settings;
+    let exists = |table: &'static str| move |id: Uuid| (table, id);
+    let mut refs = Vec::new();
+    refs.extend(st.schedule_id.map(exists("business_hour_schedules")));
+    refs.extend(st.escalation_policy_id.map(exists("escalation_policies")));
+    refs.extend(st.knowledge_base_ids.iter().copied().map(exists("knowledge_bases")));
+    for (table, id) in refs {
+        let sql = match table {
+            "business_hour_schedules" => "SELECT EXISTS (SELECT 1 FROM business_hour_schedules WHERE id = $1)",
+            "escalation_policies" => "SELECT EXISTS (SELECT 1 FROM escalation_policies WHERE id = $1)",
+            _ => "SELECT EXISTS (SELECT 1 FROM knowledge_bases WHERE id = $1)",
+        };
+        let ok: bool = sqlx::query_scalar(sql).bind(id).fetch_one(&mut **tx).await.map_err(|e| ApiError::Internal(e.to_string()))?;
+        if !ok {
+            return Err(ApiError::BadRequest("The agent references a schedule, policy, or knowledge base that doesn't exist.".into()));
+        }
+    }
+    Ok(())
+}
+
 async fn create_agent(State(s): State<AppState>, ctx: OrgCtx, Json(a): Json<AgentInput>) -> ApiResult<Json<agents::AgentRow>> {
     ctx.require(Permission::AgentsWrite)?;
     check_agent(&a)?;
     let mut tx = s.db.tenant_tx(ctx.org).await?;
+    check_agent_refs(&mut tx, &a).await?;
     let id = agents::create_agent(&mut tx, ctx.org_uuid(), &a.name, &a.description, &a.settings).await?;
     let row = agents::get_agent(&mut tx, id).await?.ok_or(ApiError::NotFound)?;
     commit(tx).await?;
@@ -88,6 +113,7 @@ async fn update_agent(
     ctx.require(Permission::AgentsWrite)?;
     check_agent(&a)?;
     let mut tx = s.db.tenant_tx(ctx.org).await?;
+    check_agent_refs(&mut tx, &a).await?;
     if !agents::update_agent(&mut tx, id, &a.name, &a.description, a.enabled, &a.settings).await? {
         return Err(ApiError::NotFound);
     }
@@ -199,17 +225,23 @@ const KNOWN: &[(&str, &str)] = &[
     ("email", "smtp"),
 ];
 
-fn check_provider(p: &telephony::ProviderInput) -> ApiResult<()> {
+fn check_provider(p: &telephony::ProviderInput, allowlist: &[String], has_existing_secret: bool) -> ApiResult<()> {
     if !KNOWN.contains(&(p.kind.as_str(), p.provider.as_str())) {
         return Err(ApiError::BadRequest(format!("Unsupported provider '{}' for kind '{}'.", p.provider, p.kind)));
     }
     if !p.settings.is_null() && !p.settings.is_object() {
         return Err(ApiError::BadRequest("settings must be an object".into()));
     }
-    // SSRF protection for configurable endpoints.
+    // SSRF protection for configurable endpoints: syntax + operator allowlist at
+    // save time; DNS resolution is re-validated and pinned at use time.
     for key in ["base_url", "api_endpoint"] {
-        if let Some(u) = p.settings.get(key).and_then(|v| v.as_str()) {
-            crate::api::platform::validate_outbound_url(u).map_err(ApiError::BadRequest)?;
+        if let Some(u) = p.settings.get(key).and_then(|v| v.as_str()).filter(|u| !u.trim().is_empty()) {
+            crate::outbound::check_approved(u, allowlist).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+            if key == "base_url" && p.secret.as_ref().is_none_or(|s| s.expose().trim().is_empty()) && !has_existing_secret {
+                return Err(ApiError::BadRequest(
+                    "A custom endpoint requires an organization-owned API key; platform keys are never sent to custom endpoints.".into(),
+                ));
+            }
         }
     }
     if p.provider == "superops" {
@@ -226,7 +258,7 @@ async fn create_provider(
     Json(p): Json<telephony::ProviderInput>,
 ) -> ApiResult<Json<telephony::ProviderRow>> {
     ctx.require(Permission::IntegrationsManage)?;
-    check_provider(&p)?;
+    check_provider(&p, &s.cfg.outbound_endpoint_allowlist, false)?;
     let mut tx = s.db.tenant_tx(ctx.org).await?;
     let row = telephony::create_provider(&mut tx, &s.secrets, ctx.org_uuid(), &p).await?;
     commit(tx).await?;
@@ -249,8 +281,9 @@ async fn update_provider(
     Json(p): Json<telephony::ProviderInput>,
 ) -> ApiResult<Json<telephony::ProviderRow>> {
     ctx.require(Permission::IntegrationsManage)?;
-    check_provider(&p)?;
     let mut tx = s.db.tenant_tx(ctx.org).await?;
+    let has_secret = telephony::get_provider(&mut tx, id).await?.ok_or(ApiError::NotFound)?.has_credential;
+    check_provider(&p, &s.cfg.outbound_endpoint_allowlist, has_secret)?;
     let row = telephony::update_provider(&mut tx, &s.secrets, ctx.org_uuid(), id, &p).await?.ok_or(ApiError::NotFound)?;
     commit(tx).await?;
     audit(&s, &ctx, "integration.updated", "provider_configuration", id, json!({"secret_rotated": p.secret.is_some()})).await?;
