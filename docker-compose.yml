@@ -1,48 +1,143 @@
-# Single-VPS deployment: backend, frontend (nginx), PostgreSQL + pgvector, Redis.
-# Copy .env.example to .env and fill it in first. Put TLS in front of port 8081
-# (deploy/caddy/Caddyfile) and set PUBLIC_BASE_URL to the public https URL.
+# Single-VPS production deployment: backend, frontend (unprivileged nginx),
+# PostgreSQL + pgvector, Redis, and optional automatic TLS (Caddy) and backups.
+#
+#   cp .env.example .env && chmod 600 .env     # fill in every value
+#   docker compose up -d --build                # app reachable on 127.0.0.1:8081
+#   docker compose --profile tls up -d          # + Caddy on :80/:443 with Let's Encrypt
+#   docker compose --profile backup run --rm backup
+#
+# Secure defaults: only the frontend/TLS ports are published (and the frontend
+# only on loopback), read-only root filesystems, no-new-privileges, dropped
+# capabilities, resource limits, health checks, and bounded logs.
 name: systemowl-voice
+
+x-hardening: &hardening
+  restart: unless-stopped
+  security_opt: ["no-new-privileges:true"]
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "5" }
+
 services:
   postgres:
+    <<: *hardening
     image: pgvector/pgvector:pg17
-    restart: unless-stopped
     environment:
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
-      APP_DB_PASSWORD: ${APP_DB_PASSWORD:?set APP_DB_PASSWORD}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:?set APP_DB_PASSWORD in .env}
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./deploy/postgres/init-app-role.sh:/docker-entrypoint-initdb.d/00-app-role.sh:ro
+    shm_size: 256m
+    mem_limit: 1g
+    cpus: 1.0
+    pids_limit: 200
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d systemowl"]
       interval: 5s
+      timeout: 3s
       retries: 20
 
   redis:
-    image: redis:7-alpine
-    restart: unless-stopped
-    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    <<: *hardening
+    image: redis:7.4-alpine
+    # Run as the image's unprivileged user directly: with cap_drop ALL the
+    # entrypoint can't chown/switch users itself.
+    user: "redis"
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--requirepass", "${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}", "--maxmemory", "64mb", "--maxmemory-policy", "allkeys-lru"]
+    read_only: true
+    cap_drop: [ALL]
+    mem_limit: 128m
+    cpus: 0.25
+    pids_limit: 64
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep PONG"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
 
   app:
+    <<: *hardening
     build: { context: ., target: app }
     image: systemowl-voice:0.1.0
-    restart: unless-stopped
     env_file: .env
     environment:
+      SYSTEMOWL_ENV: production
       DATABASE_URL: postgres://systemowl_app:${APP_DB_PASSWORD}@postgres:5432/systemowl
-      REDIS_URL: redis://redis:6379
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
       TRUST_PROXY: "true"
       WEB_DIST_DIR: ""
+      LOG_JSON: "true"
+    read_only: true
+    tmpfs: ["/tmp:size=16m"]
+    cap_drop: [ALL]
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 256
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/readyz"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 20s
     depends_on:
       postgres: { condition: service_healthy }
-      redis: { condition: service_started }
+      redis: { condition: service_healthy }
 
   web:
+    <<: *hardening
     build: { context: ., target: frontend }
     image: systemowl-voice-web:0.1.0
-    restart: unless-stopped
     ports: ["127.0.0.1:8081:8081"]
-    depends_on: [app]
+    read_only: true
+    tmpfs: ["/tmp:size=16m", "/var/cache/nginx:size=32m", "/var/run:size=1m"]
+    cap_drop: [ALL]
+    mem_limit: 128m
+    cpus: 0.5
+    pids_limit: 64
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8081/healthz"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+    depends_on:
+      app: { condition: service_healthy }
+
+  # Optional automatic HTTPS. Set SYSTEMOWL_DOMAIN and ACME_EMAIL in .env.
+  caddy:
+    <<: *hardening
+    profiles: ["tls"]
+    image: caddy:2.8-alpine
+    ports: ["80:80", "443:443"]
+    environment:
+      SYSTEMOWL_DOMAIN: ${SYSTEMOWL_DOMAIN:-}
+      ACME_EMAIL: ${ACME_EMAIL:-}
+    volumes:
+      - ./deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    mem_limit: 128m
+    depends_on: [web]
+
+  # On-demand logical backup: `docker compose --profile backup run --rm backup`.
+  backup:
+    profiles: ["backup"]
+    image: pgvector/pgvector:pg17
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - ./backups:/backups
+    entrypoint: ["sh", "-c", "umask 077 && pg_dump -h postgres -U postgres -Fc systemowl > /backups/systemowl-$$(date +%Y%m%dT%H%M%S).dump && ls -l /backups"]
+    depends_on:
+      postgres: { condition: service_healthy }
 
 volumes:
   pgdata:
+  caddy_data:
+  caddy_config:

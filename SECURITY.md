@@ -2,7 +2,7 @@
 
 ## Reporting a vulnerability
 Please **do not** open public issues for security problems. Email
-security@novavirt.example (placeholder: replace before publishing) with:
+security@novavirt.com (placeholder: replace before publishing) with:
 - a description and impact,
 - steps to reproduce or a proof of concept,
 - affected version or commit.

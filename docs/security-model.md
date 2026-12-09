@@ -9,7 +9,7 @@ content, knowledge articles, ticket text, and model output are all untrusted.
 | Dialed number (`To`) | Only after webhook signature validation | Maps to an org and agent through `telephone_numbers`. Callers never select tenants |
 | Caller ID (`From`) | No | Raises verification to *Recognized* only |
 | Caller speech | No | Redacted before storage. Wrapped as user content |
-| Verification code | Never sent to the model | Intercepted by the engine. Hashed at rest. Attempt-limited, expiring, single use |
+| Verification code | Never sent to the model | Intercepted by the engine **anywhere in an utterance** (digits, spoken number words, hyphenated forms). The rest of the sentence is still passed on. After a code has been issued on a call, code-length digit runs are scrubbed from all later caller speech. Hashed at rest. Attempt-limited, expiring, single use. Challenge issuance is serialized per contact (row lock) |
 | Model tool calls | No | Schema validation (`additionalProperties: false`), allow-list, verification level, confirmation in a later turn, idempotency, timeout, audit |
 | Knowledge, ticket, and alert text | No | Wrapped in `<untrusted_data>`. The system prompt says it is data, not instructions |
 | `HandoffData` from Twilio | No | Hint only. Transfer destinations come from the stored policy decision |
@@ -37,6 +37,21 @@ content, knowledge articles, ticket text, and model output are all untrusted.
   non-GET request.
 - Password reset links are single use, last 30 minutes, and revoke all sessions.
 
+## AI provider credentials and outbound endpoints
+- The platform key (`ANTHROPIC_API_KEY`) is sent **only** to
+  `ANTHROPIC_BASE_URL`, which the operator configures.
+- An organization-configured custom endpoint requires an organization-owned
+  key. Without one, the provider is unavailable. There is no fallback to the
+  platform key. This is enforced at save time (400) and again at use time.
+- Custom endpoints are deny-by-default: the host must be on
+  `OUTBOUND_ENDPOINT_ALLOWLIST`, use HTTPS, contain no credentials, query, or
+  fragment, and **every DNS answer** must be a public address. The validated
+  addresses are pinned into the HTTP client (`resolve_to_addrs`), so DNS
+  rebinding after validation can't redirect the connection.
+- HTTP redirects are never followed by the AI client. reqwest only strips
+  standard auth headers on redirect, and `x-api-key` would otherwise be
+  forwarded.
+
 ## Secrets
 - Integration credentials use AES-256-GCM with random nonces. The AAD is
   `org:record:purpose`. Keys are versioned (`SYSTEMOWL_MASTER_KEYS`). Secrets are
@@ -45,6 +60,44 @@ content, knowledge articles, ticket text, and model output are all untrusted.
   log text passes through `redact_text` (API keys, card-like numbers, "password
   is …").
 - Email bodies are never logged.
+
+## Call admission and state
+- Admission (limit checks plus session creation) runs in one transaction that
+  holds a per-organization advisory lock, so concurrent webhooks are serialized
+  and can't jointly exceed `max_concurrent_calls` or the per-caller limit.
+- Every limit query error aborts admission and the caller hears "temporarily
+  unavailable". Nothing fails open.
+- Webhook retries with the same `CallSid` reuse the session. A call that was
+  already connected, rejected, or finished is never reopened.
+- A call gets exactly one ConversationRelay connection. It is claimed
+  atomically on `setup`, which must carry the webhook's `CallSid`, within 10
+  minutes of admission. Duplicate or replayed sockets are closed, and later
+  upgrades are refused.
+- Terminal states (`completed`, `transferred`, `failed`, `rejected`) are
+  immutable, enforced by a database trigger. Replayed `connect-action`
+  callbacks for finished calls never dial. Duplicate status callbacks record
+  usage once.
+- Unknown call IDs and bad signatures get the same 403, so there's no oracle
+  for valid call IDs.
+- The retention job closes calls stuck in `ringing` (15 min) or `in_progress`
+  (3 h) so they stop holding capacity.
+- A call uses exactly the agent version recorded at admission, even if a new
+  version is published mid-call.
+
+## Transcripts, consent, and recording
+- When transcripts are stored, the greeting includes a configurable
+  transcription notice after the mandatory AI disclosure. The greeting can't be
+  interrupted.
+- Callers can opt out by voice ("don't transcribe", "don't record", …). The
+  opt-out is honored before the triggering utterance is stored. Lines already
+  stored for the call are deleted, and later inserts are blocked in SQL. The
+  event is recorded.
+- Retention is per organization (`transcript_retention_days`) and enforced
+  hourly. Admins can delete a transcript. Transcript views are audited.
+- Audio recording isn't implemented. A database `CHECK` constraint keeps
+  `recording_enabled` false until a consent workflow exists.
+- The operational call summary is still stored after an opt-out, because
+  technicians need it for the ticket. It contains no verification codes.
 
 ## Abuse controls
 Per-org limits on concurrent calls, calls per caller per hour, maximum call
@@ -64,15 +117,54 @@ They hold no tenant permissions. Read access needs
 is written to the tenant's own audit log, and every request made under it is
 audited as well.
 
+## Privileged database paths (audited 2026-12-09)
+| Call site | Reason | Input before it runs | Data touched |
+|---|---|---|---|
+| `twilio::incoming_call` | Map the dialed number to its tenant | Unauthenticated `To` (read-only lookup; the signature is checked next with that tenant's token) | `telephone_numbers` (id, org, agent, provider config) |
+| `twilio::relay` | Find the call to pick the signing token | `call` query param | `call_sessions` reference row (read-only). Unknown IDs get the same 403 |
+| `twilio::load_call_for_callback` | Same, for connect, dial, and status callbacks | `call` query param | Same |
+| `twilio::status_callback` | Find the call by `CallSid` | Unauthenticated `CallSid` (read-only) | Same |
+| `spawn_retention_job`, `retention` CLI | Cross-tenant retention | None | Deletes expired transcripts, challenges, sessions, tokens. Closes stale calls |
+
+Every other database access runs in `tenant_tx(org)`, with `org` taken from
+session membership or from a call row found through one of the lookups above
+and authenticated by signature. API path IDs, body IDs, and model tool inputs
+never select a tenant. Cross-tenant references in bodies fail composite foreign
+keys or reference checks; agent settings JSON is now checked as well.
+
+## Review findings (2026-12-09) and fixes
+| # | Finding | Severity | Fix | Regression test |
+|---|---|---|---|---|
+| F1 | The platform Anthropic key could be sent to an org-configured `base_url` when the org had no key | High | Custom endpoints need an org key; the platform key only goes to the platform endpoint | `hardening.rs::platform_key_is_never_sent_to_org_configured_endpoint`, `api.rs::custom_ai_endpoints_are_validated_on_save` |
+| F2 | The AI client followed redirects, forwarding `x-api-key` | High | `redirect::Policy::none()`, HTTPS-only | `systemowl-ai-anthropic::redirects_are_not_followed_and_key_is_not_forwarded` |
+| F3 | The SSRF guard checked literals only (DNS and rebinding not covered) | High | Operator allowlist, all-public DNS answers, IP pinning | `outbound::tests::*`, `hardening.rs::custom_endpoint_must_be_allowlisted_even_with_org_key` |
+| F4 | Concurrent webhooks could bypass the concurrency and per-caller limits (TOCTOU) | High | Per-org advisory lock around count-then-insert | `hardening.rs::concurrent_webhooks_cannot_exceed_concurrency_limit`, `per_caller_rate_limit_is_enforced` |
+| F5 | Usage-limit query errors defaulted to 0 (fail open) | High | Errors abort admission (fail closed) | `hardening.rs::admission_fails_closed_when_the_database_is_unavailable` (pool down); per-query errors propagate by construction (`?`) |
+| F6 | A relay WebSocket could be opened more than once or replayed for an `in_progress` call | Medium | Upgrade only for `ringing`; atomic single-use claim within 10 min | `only_one_relay_connection_per_call`, `stale_or_unknown_calls_cannot_open_a_relay` |
+| F7 | Terminal call states could be overwritten (late `complete_ai_session`, replayed callbacks); duplicate status callbacks double-counted usage | Medium | DB trigger; first-only `mark_ended`; terminal check in `connect-action` | `duplicate_status_callbacks_record_usage_once_and_terminal_state_is_kept` |
+| F8 | Webhook retries after connection could issue a new relay URL | Medium | Retry handling inside admission | `webhook_retry_reuses_the_call_and_never_reopens_it` |
+| F9 | Verification codes inside longer sentences reached the model and transcript | High | In-utterance extraction plus post-issue scrubbing | `engine.rs::verification_codes_inside_sentences_never_reach_model`, `code_like_digits_are_scrubbed_after_a_code_was_issued`, `hardening.rs::code_spoken_in_a_sentence_is_intercepted_end_to_end` |
+| F10 | Relay used the *current* published agent instead of the version recorded at admission | Low | `published_version` | Covered by slice tests (no mid-call publish test yet) |
+| F11 | Unknown relay IDs returned 404 vs. 403 (call-ID oracle) | Low | Uniform 403 | `stale_or_unknown_calls_cannot_open_a_relay` |
+| F12 | Agent settings JSON could reference another tenant's schedule, policy, or KB (runtime RLS hid them, but it fell back silently) | Low | Reference checks on save | `api.rs::agent_settings_cannot_reference_other_tenants_objects` |
+| F13 | Concurrent verification requests could race the per-contact challenge limit | Low | `SELECT … FOR UPDATE` on the contact | Not independently tested (serialization by row lock) |
+| F14 | No transcription disclosure or opt-out | Medium | Notice in greeting, voice opt-out, deletion, SQL insert guard; recording forbidden by constraint | `transcript_notice_and_opt_out_are_enforced`, `no_transcript_notice_when_transcripts_are_disabled`, `audio_recording_cannot_be_enabled`, `engine.rs::transcript_opt_out_*` |
+| F15 | Postgres init script interpolated the app password into SQL | Medium | psql variable (`:'pw'`) | Compose smoke test with a password containing quotes |
+| F16 | Compose ran containers with default privileges and no limits | Medium | read-only rootfs, `no-new-privileges`, `cap_drop: ALL`, memory, CPU, and PID limits, Redis auth, unprivileged nginx, health checks, log rotation, TLS profile, backup profile | Compose smoke test (manual, see CHANGELOG) |
+
 ## Open items
 - [ ] Redis-backed rate limiting before running more than one instance.
-- [ ] The SSRF guard checks literal IPs and hostnames, not DNS resolution.
-      Resolve-then-pin before enabling custom AI base URLs widely.
 - [ ] A WebAuthn or TOTP second factor for admin accounts.
 - [ ] Automated key rotation tooling (re-encrypt under a new version).
 - [ ] An independent penetration test and a prompt-injection red-team pass with
       a live model.
 - [ ] Confirm the Twilio WebSocket signing assumptions on a live call (see
-      `external-apis.md`).
+      `external-apis.md` and `live-smoke-test-checklist.md` step 1.3).
+- [ ] The rate limiter (per-IP login and email throttles) is in-process. The
+      DB-backed limits (calls, verification) are already shared across instances.
+- [ ] Spoken-code interception handles digits, English number words,
+      "double"/"triple", and hyphenated forms. Non-English number words and
+      unusual STT renderings remain a residual risk. Post-issue scrubbing of
+      digit runs reduces it.
 - [ ] Bound the in-memory per-call state for very long calls. The history is
       bounded; tool results are truncated.

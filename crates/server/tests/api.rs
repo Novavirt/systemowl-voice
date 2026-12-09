@@ -262,3 +262,54 @@ async fn openapi_and_health() {
     let doc: Value = r.json().await.unwrap();
     assert_eq!(doc["info"]["title"], "SystemOwl Voice API");
 }
+
+/// Regression: custom AI endpoints are rejected unless allowlisted, and never
+/// accepted without an organization-owned key.
+#[tokio::test]
+async fn custom_ai_endpoints_are_validated_on_save() {
+    let Some(s) = server().await else { return eprintln!("TEST_DATABASE_URL not set; skipping") };
+    let u = register(&s, "Epsilon MSP").await;
+    let path = format!("/api/orgs/{}/integrations", u.org);
+    for (url, secret) in [
+        ("https://attacker.example.net", Some("sk-ant-org")),
+        ("http://api.anthropic.com", Some("sk-ant-org")),
+        ("https://169.254.169.254", Some("sk-ant-org")),
+    ] {
+        let (st, _) = u
+            .post(
+                &s,
+                &path,
+                json!({"kind": "ai", "provider": "anthropic", "display_name": "x", "settings": {"base_url": url}, "secret": secret}),
+            )
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{url}");
+    }
+    // Default endpoint with an org key is fine.
+    let (st, _) = u
+        .post(&s, &path, json!({"kind": "ai", "provider": "anthropic", "display_name": "BYOK", "settings": {}, "secret": "sk-ant-org"}))
+        .await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+/// Regression: agent settings may not reference another tenant's schedule,
+/// escalation policy, or knowledge base.
+#[tokio::test]
+async fn agent_settings_cannot_reference_other_tenants_objects() {
+    let Some(s) = server().await else { return eprintln!("TEST_DATABASE_URL not set; skipping") };
+    let a = register(&s, "Zeta MSP").await;
+    let b = register(&s, "Eta MSP").await;
+    let (_, sched) = a.get(&s, &format!("/api/orgs/{}/schedules", a.org)).await;
+    let foreign_schedule = sched[0]["id"].as_str().unwrap().to_string();
+    let (_, agents) = b.get(&s, &format!("/api/orgs/{}/agents", b.org)).await;
+    let agent = &agents[0];
+    let mut settings = agent["draft_config"].clone();
+    settings["schedule_id"] = json!(foreign_schedule);
+    let r =
+        b.c.put(format!("{}/api/orgs/{}/agents/{}", s.base, b.org, agent["id"].as_str().unwrap()))
+            .header("x-csrf-token", &b.csrf)
+            .json(&json!({"name": "Agent", "settings": settings}))
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+}

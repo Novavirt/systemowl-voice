@@ -52,6 +52,11 @@ async fn update_org(State(s): State<AppState>, ctx: OrgCtx, Json(u): Json<orgs::
     {
         return Err(ApiError::BadRequest("rmm_mode must be none, demo, or external".into()));
     }
+    if let Some(n) = &u.transcript_notice
+        && (n.trim().is_empty() || n.len() > 300)
+    {
+        return Err(ApiError::BadRequest("The transcription notice must be 1–300 characters.".into()));
+    }
     let mut tx = s.db.tenant_tx(ctx.org).await?;
     let o = orgs::update_org(&mut tx, ctx.org_uuid(), &u).await?;
     commit(tx).await?;

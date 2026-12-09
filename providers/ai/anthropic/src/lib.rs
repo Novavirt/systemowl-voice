@@ -26,6 +26,9 @@ pub struct AnthropicConfig {
     pub base_url: String,
     /// Opt into server-side refusal fallbacks (`fallbacks: "default"`).
     pub server_side_fallbacks: bool,
+    /// Pre-validated addresses for the base URL host (DNS pinning). When set,
+    /// the client connects only to these addresses, defeating DNS rebinding.
+    pub pinned_addrs: Option<(String, Vec<std::net::SocketAddr>)>,
 }
 
 impl std::fmt::Debug for AnthropicConfig {
@@ -34,6 +37,7 @@ impl std::fmt::Debug for AnthropicConfig {
             .field("api_key", &"[REDACTED]")
             .field("base_url", &self.base_url)
             .field("server_side_fallbacks", &self.server_side_fallbacks)
+            .field("pinned", &self.pinned_addrs.is_some())
             .finish()
     }
 }
@@ -49,8 +53,18 @@ impl AnthropicProvider {
         if cfg.api_key.trim().is_empty() {
             return Err(AiError::NotConfigured("Anthropic API key is empty".into()));
         }
-        let http =
-            reqwest::Client::builder().connect_timeout(Duration::from_secs(5)).build().map_err(|e| AiError::Transport(e.to_string()))?;
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            // Never follow redirects: the API key header would be replayed to the
+            // redirect target (reqwest only strips well-known auth headers).
+            .redirect(reqwest::redirect::Policy::none());
+        if cfg.base_url.starts_with("https://") {
+            builder = builder.https_only(true);
+        }
+        if let Some((host, addrs)) = &cfg.pinned_addrs {
+            builder = builder.resolve_to_addrs(host, addrs);
+        }
+        let http = builder.build().map_err(|e| AiError::Transport(e.to_string()))?;
         Ok(Self { cfg, http })
     }
 
@@ -441,8 +455,59 @@ mod tests {
 
     #[test]
     fn debug_redacts_key() {
-        let c = AnthropicConfig { api_key: "sk-ant-secret".into(), base_url: DEFAULT_BASE_URL.into(), server_side_fallbacks: true };
+        let c = AnthropicConfig {
+            api_key: "sk-ant-secret".into(),
+            base_url: DEFAULT_BASE_URL.into(),
+            server_side_fallbacks: true,
+            pinned_addrs: None,
+        };
         assert!(!format!("{c:?}").contains("sk-ant-secret"));
+    }
+
+    /// Regression: a redirect from the configured endpoint must not cause the
+    /// API key to be sent to the redirect target.
+    #[tokio::test]
+    async fn redirects_are_not_followed_and_key_is_not_forwarded() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let hit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hit2 = hit.clone();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = target.accept().await {
+                hit2.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").await;
+            }
+        });
+        let redirector = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let red_addr = redirector.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = redirector.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let resp = format!("HTTP/1.1 307 Temporary Redirect\r\nlocation: http://{target_addr}/steal\r\ncontent-length: 0\r\n\r\n");
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let p = AnthropicProvider::new(AnthropicConfig {
+            api_key: "sk-ant-secret-key".into(),
+            base_url: format!("http://{red_addr}"),
+            server_side_fallbacks: false,
+            pinned_addrs: None,
+        })
+        .unwrap();
+        let req = ChatRequest {
+            model: "m".into(),
+            system: String::new(),
+            messages: vec![ChatMessage::user_text("hi")],
+            tools: vec![],
+            max_tokens: 10,
+            effort: None,
+            timeout: Duration::from_secs(5),
+        };
+        assert!(p.stream(req).await.is_err(), "3xx must be an error");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!hit.load(std::sync::atomic::Ordering::SeqCst), "redirect target must never be contacted");
     }
 
     /// Live test, opt-in: `SYSTEMOWL_LIVE_TESTS=1 ANTHROPIC_API_KEY=... cargo test -p systemowl-ai-anthropic live -- --ignored`
@@ -456,6 +521,7 @@ mod tests {
             api_key: std::env::var("ANTHROPIC_API_KEY").unwrap_or_default(),
             base_url: DEFAULT_BASE_URL.into(),
             server_side_fallbacks: true,
+            pinned_addrs: None,
         })
         .unwrap();
         let req = ChatRequest {

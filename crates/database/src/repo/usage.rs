@@ -253,5 +253,14 @@ pub async fn apply_retention(c: &mut Conn) -> DbResult<RetentionReport> {
             .await?
             .rows_affected();
     sqlx::query("DELETE FROM email_tokens WHERE expires_at < now() - interval '7 days'").execute(&mut *c).await?;
+    // Calls that never reached a terminal state (lost callbacks) are closed so
+    // they stop occupying capacity and cannot be resumed.
+    sqlx::query(
+        "UPDATE call_sessions SET status = 'failed', outcome = coalesce(outcome, 'abandoned'), ended_at = coalesce(ended_at, now())
+         WHERE (status = 'ringing' AND started_at < now() - interval '15 minutes')
+            OR (status = 'in_progress' AND started_at < now() - interval '3 hours')",
+    )
+    .execute(&mut *c)
+    .await?;
     Ok(RetentionReport { transcripts_deleted: transcripts, verifications_deleted: verifications, sessions_deleted: sessions })
 }
