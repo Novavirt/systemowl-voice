@@ -1,0 +1,27 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
+SemVer.
+
+## [Unreleased] — 0.1.0
+### Added
+- Rust modular monolith: domain, database (forced RLS), orchestration, server.
+- Twilio ConversationRelay telephony: signed webhooks and WebSockets, TwiML,
+  streaming, interruption, DTMF, transfer with failover and callback fallback.
+- Anthropic Claude provider (streaming SSE, tool use, thinking-block
+  preservation) and a deterministic mock provider.
+- Policy-enforced tool registry (16 tools) with verification levels,
+  confirmation, idempotency, and audit.
+- Email one-time-code caller verification that never reaches the model or the
+  transcript.
+- Local ticketing, demo RMM (synthetic), knowledge base with versioning and
+  full-text search.
+- Business hours (IANA, DST, holidays, closures) and a deterministic escalation
+  engine.
+- Auth: registration, Argon2id, sessions + CSRF, email verification, password
+  reset, invitations, RBAC, audited platform-admin grants.
+- React admin UI covering every section in the spec, in light and dark themes.
+- Usage tracking with estimated costs and abuse limits. Audit logs. Retention
+  job.
+- Docker Compose deployment, CI workflows, documentation, hackathon materials.

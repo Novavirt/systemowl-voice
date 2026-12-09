@@ -1,0 +1,29 @@
+[package]
+name = "systemowl-orchestration"
+description = "Real-time conversation orchestration, tool registry, and tool policy engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+systemowl-domain.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+futures.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+jiff.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+sha2.workspace = true
+base64.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+systemowl-ai-mock.workspace = true

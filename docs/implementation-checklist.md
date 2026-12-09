@@ -1,0 +1,140 @@
+# Implementation checklist: v0.1.0
+
+Legend:
+- ✅ **Tested**: implemented and covered by automated tests.
+- 🟢 **Implemented**: works, but has limited or only manual verification.
+- 🟡 **Partial**: works with the limitations noted.
+- ⛔ **Blocked**: needs credentials or documentation we don't have.
+- ⏭ **Deferred**: intentionally out of scope for v0.1.0.
+
+Last updated: 2026-12-09.
+
+## Vertical slices
+| Item | Status | Evidence |
+|---|---|---|
+| Slice 1: incoming call → ConversationRelay WS → AI → streamed speech → completed session | ✅ | `crates/server/tests/slices.rs::slice_1_*` (real HTTP and WS, mock AI) |
+| Slice 2: caller ID → authorized tool → local ticket → spoken confirmation | ✅ | `slices.rs::slice_2_*` |
+| Live Twilio call with a real number | 🟡 | The protocol follows the official docs, and a simulated call through the call simulator works. A live call has **not** been made yet because no Twilio credentials were available during development. |
+| Live Claude conversation | 🟡 | Wire format unit-tested. The live smoke test is opt-in (`live_streaming_smoke`) and hasn't been run, since no key was provided. |
+
+## Platform
+| Area | Status | Notes |
+|---|---|---|
+| Cargo workspace, modular monolith | ✅ | ADR 0001 |
+| PostgreSQL schema (44 tables) + migrations | ✅ | `migrations/0001_initial.sql` |
+| Tenant isolation: forced RLS, composite FKs, fail-closed | ✅ | `crates/database/tests/tenancy.rs` |
+| Privileged paths (`system_tx`) reviewed and logged | 🟢 | Inbound routing, relay auth, Twilio callbacks, retention |
+| Refuse to start in production if the DB role bypasses RLS | 🟢 | `main.rs` |
+| Health and readiness endpoints | ✅ | `/healthz`, `/readyz` |
+| OpenAPI document | ✅ | `/api/openapi.json`. Schemas derived, operations listed and tested for ref integrity |
+| Structured JSON logging | 🟢 | `LOG_JSON` |
+| Docker image + Compose (backend, frontend, Postgres/pgvector, Redis) | 🟢 | Built locally. Compose not yet run end to end on a VPS |
+| CI (fmt, clippy, tests with Postgres, web checks, audits, docker) | 🟢 | `.github/workflows/ci.yml`. Not yet executed on GitHub (repo not published) |
+
+## Authentication and authorization
+| Item | Status | Notes |
+|---|---|---|
+| Registration and organization onboarding | ✅ | `tests/api.rs` |
+| Email/password login, Argon2id | ✅ | |
+| Sessions (hashed tokens, HttpOnly, SameSite=Strict), CSRF header | ✅ | |
+| Email verification, password reset (revokes sessions) | 🟢 | Flows implemented; reset is covered indirectly |
+| Invitations (single use, email-bound) | ✅ | |
+| RBAC with 6 roles | ✅ | Domain unit tests + API test |
+| Session listing and revocation | 🟢 | |
+| Auth rate limiting and lockout | ✅ | In-process limiter + DB lockout after 10 failures |
+| Platform admin break-glass grants (audited, expiring, read-only) | 🟢 | API only, no UI |
+| OIDC/SAML | ⏭ | Design allows adding identity providers |
+
+## Telephony
+| Item | Status | Notes |
+|---|---|---|
+| Provider capability discovery | 🟢 | `/capabilities` |
+| Twilio webhook signature validation (HTTP + WS) | ✅ | Documented test vector, port variants, spoofed-host rejection |
+| TwiML generation (escaping) | ✅ | |
+| ConversationRelay messages (setup/prompt/interrupt/dtmf/info/error; text/play/sendDigits/end) | ✅ | |
+| `setup.callSid` bound to the authenticated webhook | ✅ | |
+| Multiple Twilio accounts per org (per-number provider config) | 🟢 | Token looked up per number. Not tested with real subaccounts |
+| Human transfer (`end` → `<Dial>`), failover across destinations, callback fallback | ✅ | `tests/api.rs::transfer_*` |
+| Status callback (final duration, usage) | 🟢 | |
+| Session reconnection (`applicationReconnect`) | ⏭ | Not enabled. A dropped socket ends the AI session and the `<Connect action>` fallback applies. Needs engine state handoff |
+| Mock telephony (scripted client + interactive simulator) | ✅ | |
+| Recording | ⏭ | Disabled by default. Consent workflow not built |
+| Outbound calls | ⏭ | Out of scope by spec |
+
+## AI
+| Item | Status | Notes |
+|---|---|---|
+| Provider trait (streaming, tools, usage, cancellation, retries, timeouts, capabilities) | ✅ | |
+| Anthropic Claude (raw HTTP + SSE, thinking blocks preserved, server-side refusal fallbacks) | 🟡 | Unit-tested against recorded event shapes; live untested |
+| Mock provider | ✅ | |
+| Per-org BYOK keys (encrypted) | 🟢 | |
+| OpenAI provider | ⏭ | Deferred per spec ("one provider end to end first") |
+| Structured outputs | 🟡 | Summaries use JSON-in-text parsing with deterministic fallback |
+
+## Orchestration and tools
+| Item | Status | Notes |
+|---|---|---|
+| Engine: streaming, cancellation on new utterance, interruption (delivered vs. generated) | ✅ | `crates/orchestration/tests/engine.rs` |
+| Bounded history without splitting tool pairs | ✅ | |
+| Token budget, max duration, provider-failure fallback | ✅ / 🟢 | Budget and duration are implemented; failover is tested |
+| AI disclosure in greeting | ✅ | Auto-prepended if missing |
+| All 16 tools | ✅ | Typed schemas, verification levels, timeouts, audit, defined errors |
+| Confirmation in a later turn for consequential tools | ✅ | |
+| Idempotency (in-call + DB unique keys) | ✅ | |
+| Prompt-injection defenses (untrusted wrappers, identifier rejection, policy enforcement) | ✅ | |
+| Post-call summaries (AI + deterministic fallback), attached to tickets | ✅ | |
+
+## Caller verification
+| Item | Status |
+|---|---|
+| Caller ID → Recognized only | ✅ |
+| Email OTP to the *registered* address; hashed, expiring, attempt-limited, single use | ✅ |
+| Spoken or keypad codes intercepted before the model; redacted transcript | ✅ |
+| Rate limits per contact | ✅ |
+| Elevated verification | ⏭ (level reserved) |
+
+## Integrations
+| Item | Status | Notes |
+|---|---|---|
+| Vendor-neutral PSA and RMM traits | ✅ | |
+| Local ticketing (statuses, priorities, notes, per-org numbering) | ✅ | |
+| Demo RMM (synthetic, disclosed as synthetic) | ✅ | |
+| SuperOps PSA/RMM | ⛔ | Settings validated (SSRF-safe). Every data operation returns "not configured" until the GraphQL operations are verified with real access. See `docs/external-apis.md` |
+| No silent success on external failure | ✅ | |
+
+## Knowledge
+| Item | Status | Notes |
+|---|---|---|
+| Org-wide and customer-specific knowledge bases | ✅ | |
+| Draft/published/archived, versioning | ✅ | |
+| Markdown/text authoring and upload (.md/.txt) | 🟢 | PDF/DOCX deferred |
+| Keyword search (Postgres FTS with verbose-query fallback) | ✅ | |
+| Semantic search (pgvector schema, chunking, query function) | 🟡 | Storage and query exist. No embedding provider is wired yet, so search is keyword-only today |
+| Retrieved-article tracking per call | 🟢 | Tracked in call state and tool audit |
+
+## Policies
+| Item | Status |
+|---|---|
+| Business hours: IANA zones, DST, multiple windows, holidays, closures | ✅ |
+| Overrides: agent → customer → org | ✅ |
+| Escalation engine (deterministic, severity floor, first-match rules) | ✅ |
+| Destinations: phone/SIP/queue, availability, failover, callback fallback | ✅ |
+
+## Calls, usage, audit
+| Item | Status | Notes |
+|---|---|---|
+| Call records, events, transcripts (redacted), summaries, tool executions | ✅ | |
+| Transcript retention (automatic), deletion, restricted and audited access | 🟢 | Hourly job |
+| Usage metrics with estimated costs; limits on concurrency, per-caller rate, daily tokens and spend | 🟢 | Limits enforced at call start |
+| Audit logging | ✅ | |
+
+## Admin UI
+| Area | Status |
+|---|---|
+| All 15 navigation sections, light/dark theme, empty/loading/error states | 🟢 |
+| Frontend tests (utilities, API client, states) | ✅ (9 tests) |
+| Structured escalation-rule editor | 🟡 JSON editor with validation |
+| UI for platform grants, sites | ⏭ (API exists) |
+
+## Known security items to review before production
+See [`docs/security-model.md`](security-model.md#open-items).

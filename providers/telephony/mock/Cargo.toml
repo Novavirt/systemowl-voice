@@ -1,0 +1,23 @@
+[package]
+name = "systemowl-telephony-mock"
+description = "Scripted ConversationRelay client used for tests and local demos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+systemowl-telephony-twilio.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+futures.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+reqwest.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "systemowl-call-sim"
+path = "src/bin/call-sim.rs"

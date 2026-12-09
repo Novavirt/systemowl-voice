@@ -1,0 +1,25 @@
+[package]
+name = "systemowl-domain"
+description = "Core domain types, policies, and provider traits for SystemOwl Voice"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+jiff.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+regex.workspace = true
+utoipa.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

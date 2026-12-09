@@ -1,0 +1,18 @@
+[package]
+name = "systemowl-integrations-superops"
+description = "SuperOps PSA/RMM adapter (pending verified API access)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+systemowl-domain.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,25 @@
+# Development dependencies only. Run the backend with `cargo run` and the
+# frontend with `npm run dev` (apps/web).
+name: systemowl-voice-dev
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres_dev_password
+    ports: ["127.0.0.1:55432:5432"]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./deploy/postgres/init.sql:/docker-entrypoint-initdb.d/00-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      retries: 10
+  redis:
+    image: redis:7-alpine
+    ports: ["127.0.0.1:56379:6379"]
+  mailpit:
+    image: axllent/mailpit:latest
+    ports: ["127.0.0.1:58025:8025", "127.0.0.1:51025:1025"]
+volumes:
+  pgdata:

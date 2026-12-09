@@ -1,0 +1,6 @@
+# Example TLS termination with automatic HTTPS (Let's Encrypt).
+# Replace voice.example.com with your domain and set PUBLIC_BASE_URL=https://voice.example.com.
+voice.example.com {
+    encode gzip
+    reverse_proxy 127.0.0.1:8081
+}

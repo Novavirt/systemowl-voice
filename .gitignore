@@ -1,0 +1,7 @@
+/target
+**/node_modules
+apps/web/dist
+.env
+*.log
+.DS_Store
+.idea/

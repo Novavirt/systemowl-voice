@@ -1,0 +1,18 @@
+# Opt-in live provider tests. Run manually; incurs provider charges.
+name: Live provider tests
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  anthropic:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - env:
+          SYSTEMOWL_LIVE_TESTS: "1"
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: cargo test -p systemowl-ai-anthropic live -- --ignored
