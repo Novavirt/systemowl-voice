@@ -1,56 +1,46 @@
 # Hackathon requirements checklist
 
-## Verification status of the official rules (2026-12-09)
-Automated access to `twilio.devpost.com`, `/rules`, and `/resources` returned
-**HTTP 403**, so the official pages could not be read in full. The items below
-come from a search-engine extract of the official rules page plus
-community sources. Each row is labeled with its confidence:
+## Official requirements
+Source: https://twilio.devpost.com/rules, confirmed by the project owner on
+2026-12-10. My automated fetches of Devpost were refused (HTTP 403), so this
+table reflects the owner's confirmed reading of the official rules.
 
-- **Official (extract)**: text attributed to https://twilio.devpost.com/rules
-  in search results. The full page was not read.
-- **Secondary**: Devpost's announcement on X, or community checklists. Not
-  authoritative.
-- **Unverified**: no source found.
+| # | Official requirement | Our status | Action / evidence |
+|---|---|---|---|
+| R1 | **Submission deadline: January 25, 2027, 8:00 PM Eastern** | ⏳ | Plan: freeze features by Jan 18 (spec phase 6), submit by Jan 24 |
+| R2 | **Judging period: February 4–16, 2027** | ⏳ | The demo deployment, phone number, AI key, and Twilio balance must stay live **through Feb 16, 2027** (see R10) |
+| R3 | Organizations may enter **through an authorized representative** | ⏳ Owner action | Novavirt Inc. must designate the representative who submits |
+| R4 | **MIT is an acceptable open-source license** | ✅ | `LICENSE` (MIT, © Novavirt Inc.) at the repository root |
+| R5 | Public repository on **GitHub, GitLab, or Bitbucket** | ✅ | https://github.com/Novavirt/systemowl-voice (public) |
+| R6 | **Existing projects must be substantially modified during the competition** | ⚠️ Owner to confirm | The repository's first commit was made during the submission period, which opened Dec 1, 2026. Git history documents the work. Any pre-existing Novavirt code must not be relied on (none is included) |
+| R7 | Demo video **publicly available on YouTube**, **under three minutes** | ⏳ | Script: `demo-script.md` (2:45, live call within 10–15 s). Recording needs the live deployment. Upload as Public or Unlisted per the rules' wording. Owner to verify |
+| R8 | Architecture diagram is **optional** | ✅ (provided) | `architecture.md` |
+| R9 | **The telephone number must be included in the submission** | ⛔ Needs authorization | Paid Twilio account and number purchase. ConversationRelay isn't available on trial accounts according to community sources; check in the Twilio Console |
+| R10 | Judges get **free, unrestricted testing access through the end of judging** | ⏳ Design ready | Judges call the number with no account needed. Anonymous callers get the full non-account flow. For verified flows, add judges as demo contacts (`systemowl-voice add-demo-contact`); they only see synthetic data. Set platform limits high enough not to block judges, and fund Twilio and Anthropic through Feb 16 |
+| R11 | Prizes are **payable to the organization** when it enters as one | ℹ️ | No action |
+| R12 | **Five equally weighted judging criteria**: technological implementation, design, potential impact, innovation, presentation | ✅ Mapped below | |
 
-**Action required before submission:** a human must open
-https://twilio.devpost.com/rules in a browser, read it in full, and correct
-this table. Pay particular attention to eligibility (Novavirt Inc. entering as
-an organization), pre-existing work rules, and the judge-access requirements.
+### Judging criteria mapping
+| Criterion (equal weight) | What demonstrates it |
+|---|---|
+| Technological implementation | Real-time ConversationRelay streaming, interruption and cancellation, policy-enforced tools, forced row-level security, signed webhooks and WebSockets, 150+ automated tests |
+| Design | Natural turn-taking, AI disclosure plus transcription notice, keypad or spoken verification, polished admin console |
+| Potential impact | Real MSP and IT service desk workload (FringeIT design partner), self-hostable, MIT license |
+| Innovation | The model never decides permissions, verification codes never reach the model, deterministic escalation with live transfer and callback fallback |
+| Presentation | `demo-script.md`: live call in the first seconds, four scenarios, architecture close |
 
-| Item | What we found | Confidence |
-|---|---|---|
-| Submission period | Dec 1, 2026 9:00 am PT → **Jan 25, 2027 5:00 pm PT** (= 8:00 pm ET, matching the project spec) | Official (extract) |
-| Eligibility | Individuals, teams, and organizations may enter. Teams name one representative to submit | Official (extract) |
-| Tracks | Two: an agent that gets things done (Track 1, our track) and a character that reacts to callers | Secondary (Devpost announcement) |
-| Required Twilio products | Build with ConversationRelay or Agent Connect | Secondary |
-| Judging | Includes how well the project uses ConversationRelay, Agent Connect, Media Streams, or Elastic SIP, and how it handles real-time speech, **interruptions, and latency** | Official (extract) |
-| Prizes | $30,000 total; $7,500 top prize per track | Secondary |
-| Public repo, MIT license | Listed in a community checklist | Secondary (the spec requires both anyway) |
-| Demo video under 3 minutes | Listed in a community checklist | Secondary (the spec requires it anyway) |
-| Live Twilio number in the submission so judges can call | Listed in a community checklist | Secondary |
-| Twilio account type | Trial accounts reportedly can't use ConversationRelay, so an upgraded (paid) account is needed. A $25 promo code reportedly goes to registered entrants, with requests closing before Jan 22, 2027 | Secondary. **Paid account requires authorization** |
-| Newly created work / pre-existing code | Not found | Unverified |
-| Judge testing duration (must the number stay live through judging?) | Not found | Unverified |
+## Remaining items from the project spec
+| Requirement | Status |
+|---|---|
+| Functioning real-time AI voice agent on a live call | ⏳ Not yet run. See `../live-smoke-test-checklist.md` |
+| Accessible demo instructions | ✅ `judge-testing.md` |
+| Reproducible local install | ✅ README, Compose smoke-tested locally |
+| No mocked integration presented as live | ✅ Synthetic RMM and blocked SuperOps are disclosed |
 
-Sources: [Devpost rules (search extract)](https://twilio.devpost.com/rules) ·
-[Devpost announcement on X](https://x.com/devpost/status/2127811211748122654) ·
-[aicontest.info summary](https://aicontest.info/contest/twilio-voice-ai-hackathon/) ·
-[community checklist (GitHub)](https://github.com/stephanbaumgartner-TUM/twilio-voice-ai-hackathon)
-
-## Project status against the requirements
-| Requirement | Status | Notes |
-|---|---|---|
-| Track 1: Voice AI Agent on ConversationRelay | ✅ Built | ConversationRelay WebSocket protocol, TwiML, signatures |
-| Interruption handling and latency (judging) | ✅ Built, ⏳ live-unverified | Interruption cancels generation and records delivered text (tested with mocks). Latency must be measured on a live call (smoke test step 1.4) |
-| Working Twilio phone number | ⛔ Blocked | Needs a paid Twilio account and number purchase. **Requires authorization** |
-| Functioning real-time AI voice agent (live) | ⏳ Not yet run | Works end to end with the call simulator and mock AI. Live Twilio + Claude call pending (`docs/live-smoke-test-checklist.md`) |
-| Public source repository | ⛔ Blocked | Publishing requires owner authorization |
-| MIT license at repository root | ✅ | `LICENSE` |
-| Project description | ✅ | `README.md`, `submission.md` |
-| Demo instructions | ✅ | `judge-testing.md` |
-| Judge testing environment and number in the Devpost submission | ⛔ Blocked | Needs deployment plus a number. Judge contacts must be added so verification works for them |
-| Architecture diagram | ✅ | `architecture.md` |
-| Demo video under 3 min, live call within 10–15 s | ⏳ | Script complies (`demo-script.md`, 2:45). Recording requires the live deployment |
-| Reproducible local install | ✅ | README quick start. Compose smoke-tested locally |
-| No mocked integration claimed as functional | ✅ | Synthetic RMM and blocked SuperOps are disclosed |
-| Team registration and promo code request (before Jan 22, 2027) | ⏳ | Owner action |
+## Before submitting (owner checklist)
+- [ ] Authorized representative designated (R3)
+- [ ] Twilio account upgraded, number purchased, and ConversationRelay enabled (R9). **Requires spend authorization**
+- [ ] Deployed with TLS; live smoke test completed and results recorded
+- [ ] Judge access plan: number in the submission, demo contacts for judges, budget and limits sized through Feb 16 (R2, R10)
+- [ ] Video recorded, under 3 minutes, on YouTube (R7)
+- [ ] Re-read the rules page once more on submission day for last-minute changes

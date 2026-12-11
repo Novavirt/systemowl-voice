@@ -7,7 +7,7 @@ Legend:
 - ⛔ **Blocked**: needs credentials or documentation we don't have.
 - ⏭ **Deferred**: intentionally out of scope for v0.1.0.
 
-Last updated: 2026-12-09 (production-hardening pass). Live-integration test plan: [`live-smoke-test-checklist.md`](live-smoke-test-checklist.md), **not yet executed**.
+Last updated: 2026-12-10 (review 2: privacy and usage). Live-integration test plan: [`live-smoke-test-checklist.md`](live-smoke-test-checklist.md), **not yet executed**.
 
 ## Vertical slices
 | Item | Status | Evidence |
@@ -130,8 +130,14 @@ Last updated: 2026-12-09 (production-hardening pass). Live-integration test plan
 | Call records, events, transcripts (redacted), summaries, tool executions | ✅ | |
 | Transcript retention (automatic), deletion, restricted and audited access | 🟢 | Hourly job |
 | Transcription notice in greeting; caller voice opt-out (deletes stored lines, blocks new ones) | ✅ | `tests/hardening.rs`, `engine.rs` |
+| Consent enforced in the database (insert/delete/sticky triggers) | ✅ | `hardening.rs::transcript_consent_is_enforced_by_the_database` |
+| Independent privacy settings: transcripts, AI summaries, ticket summary notes; metadata-only summaries after opt-out | ✅ | `hardening.rs`, `engine.rs` |
 | Audio recording | ⏭ | Not implemented. A DB constraint keeps it disabled |
-| Usage metrics with estimated costs; limits on concurrency, per-caller rate, daily tokens and spend | 🟢 | Limits enforced at call start |
+| Usage metrics with estimated costs; limits on concurrency, per-caller rate, daily tokens and spend | ✅ | Enforced at admission **and before every AI request mid-call** (fail closed); exhaustion hands off to a human or callback |
+| Platform-wide limits (concurrency, daily tokens, daily spend) for the hosted demo | ✅ | `PLATFORM_*` env vars |
+| Post-call summarization counted in usage | ✅ | |
+| Per-turn latency instrumentation (`turn_metrics` events, call-detail latency card) | ✅ | Local mock baseline only; live latency not yet measured |
+| Judge/tester contacts restricted to the synthetic demo tenant (`add-demo-contact`) | ✅ | |
 | Audit logging | ✅ | |
 
 ## Admin UI
@@ -145,18 +151,19 @@ Last updated: 2026-12-09 (production-hardening pass). Live-integration test plan
 ## Known security items to review before production
 See [`docs/security-model.md`](security-model.md#open-items).
 
-## Last verification run (2026-12-09, local, after the hardening pass)
+## Last verification run (2026-12-10, local, after review 2)
 Database-backed tests ran against PostgreSQL 17 + pgvector as a
-non-superuser role (`TEST_DATABASE_URL` set), so none were skipped.
+non-superuser role (`TEST_DATABASE_URL` set), so none were skipped. The
+server suites were run three times with no flaky failures.
 
 | Suite | Result |
 |---|---|
 | `cargo fmt --check`, `cargo clippy -D warnings` | Clean |
-| Rust: 13 test binaries | **129 passed, 0 failed, 1 ignored** (`live_streaming_smoke`, opt-in live Anthropic test, not run) |
-| — domain 31 · twilio 10 · anthropic 7 · mock 2 · database unit 7 · tenancy 11 · superops 1 · orchestration unit 5 · engine 20 · server unit 9 · api 7 · hardening 15 · slices 4 | |
+| Rust: 13 test binaries | **143 passed, 0 failed, 1 ignored** (`live_streaming_smoke`, opt-in live Anthropic test, not run) |
+| — domain 31 · twilio 10 · anthropic 7 · mock 2 · database unit 7 · tenancy 11 · superops 1 · orchestration unit 5 · engine 26 · server unit 9 · api 7 · hardening 23 · slices 4 | |
 | Web: typecheck, lint, build | Clean |
 | Web: vitest | 9 passed |
 | `npm audit --omit=dev` | 0 vulnerabilities |
-| `cargo audit` | Not run locally (not installed); runs in CI (`rustsec/audit-check`) |
-| Hardened Compose smoke test (local Docker) | All services healthy; `/readyz` 200 through nginx; unsigned webhook 403; backup dump created (mode 600); app read-only, non-root, `cap_drop=ALL`; nginx uid 101 |
-| Live Twilio and Anthropic | **Not run.** See `live-smoke-test-checklist.md` |
+| `cargo audit` | Not run locally (not installed); runs in CI |
+| Local latency baseline (call simulator → real HTTP/WS → mock AI → PostgreSQL, debug build) | Server-side first token 2–3 ms, turn 2–4 ms (3 turns). **Not representative of Claude or Twilio** |
+| Live Twilio and Anthropic | **Not run.** No live call or API request has been made. See `live-smoke-test-checklist.md` |

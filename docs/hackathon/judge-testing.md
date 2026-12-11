@@ -4,10 +4,13 @@
 _Phone number, test caller credentials, and the access window will be published
 here once the demo deployment is authorized and live._
 
-Because caller ID and email verification are tied to registered contacts, judges
-will get either:
-- a judge-specific contact whose email they control (the code arrives in their
-  inbox), or
+Access is free and unrestricted through the end of judging (Feb 16, 2027).
+Because caller ID and email verification are tied to registered contacts,
+judges will get either:
+- a judge-specific contact whose email they control. The operator registers
+  it with `systemowl-voice add-demo-contact +1PHONE judge@example.com First Last`,
+  which only works on the synthetic demo tenant. The code arrives in the
+  judge's inbox, and the judge only ever sees synthetic data. Or:
 - anonymous-caller behavior from any phone: intake tickets, business hours, and
   escalation, with no account data.
 

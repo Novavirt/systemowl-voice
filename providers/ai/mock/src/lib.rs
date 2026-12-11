@@ -47,7 +47,8 @@ impl MockAi {
         Self { inner: Arc::new(Inner { token_delay: d, ..inner }) }
     }
 
-    /// Queue a provider failure as the next reply.
+    /// Queue a provider failure as the next reply. `"timeout"`, `"auth"`, and
+    /// `"invalid:<message>"` map to specific errors; anything else is 503.
     pub fn push_error(&self, msg: &str) {
         self.inner.script.lock().unwrap().push_back(Err(msg.to_string()));
     }
@@ -100,6 +101,8 @@ impl AiProvider for MockAi {
         let reply = match reply {
             Ok(r) => r,
             Err(e) if e == "timeout" => return Err(AiError::Timeout),
+            Err(e) if e.starts_with("invalid:") => return Err(AiError::InvalidRequest(e["invalid:".len()..].to_string())),
+            Err(e) if e == "auth" => return Err(AiError::Auth),
             Err(_) => return Err(AiError::Unavailable { status: 503 }),
         };
 

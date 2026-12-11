@@ -76,6 +76,31 @@ pub async fn daily(c: &mut Conn, days: i32) -> DbResult<Vec<DailyUsageRow>> {
     .await?)
 }
 
+/// Platform-wide totals across all tenants, for hosted-demo protection:
+/// (active calls, AI tokens today, estimated spend today). Elevates to
+/// privileged visibility for these aggregate reads only, then restores the
+/// tenant scope. Reviewed privileged path (aggregates only, no row data).
+pub async fn platform_totals(c: &mut Conn) -> DbResult<(i64, f64, f64)> {
+    let org: Option<String> = sqlx::query_scalar("SELECT current_setting('app.org_id', true)").fetch_one(&mut *c).await?;
+    sqlx::query("SELECT set_config('app.privileged', 'on', true)").execute(&mut *c).await?;
+    let r: Result<(i64, f64, f64), sqlx::Error> = sqlx::query_as(
+        "SELECT
+            (SELECT count(*) FROM call_sessions
+              WHERE (status = 'in_progress' AND started_at > now() - interval '3 hours')
+                 OR (status = 'ringing' AND started_at > now() - interval '2 minutes')),
+            coalesce((SELECT sum(quantity) FROM usage_records WHERE recorded_at >= date_trunc('day', now())
+                        AND metric IN ('ai_input_tokens', 'ai_output_tokens')), 0)::float8,
+            coalesce((SELECT sum(estimated_cost_usd) FROM usage_records WHERE recorded_at >= date_trunc('day', now())), 0)::float8",
+    )
+    .fetch_one(&mut *c)
+    .await;
+    sqlx::query("SELECT set_config('app.privileged', '', true), set_config('app.org_id', $1, true)")
+        .bind(org.unwrap_or_default())
+        .execute(&mut *c)
+        .await?;
+    Ok(r?)
+}
+
 /// AI tokens and estimated spend so far today (UTC) for limit enforcement.
 pub async fn today_totals(c: &mut Conn) -> DbResult<(f64, f64)> {
     Ok(sqlx::query_as(
@@ -253,6 +278,10 @@ pub async fn apply_retention(c: &mut Conn) -> DbResult<RetentionReport> {
             .await?
             .rows_affected();
     sqlx::query("DELETE FROM email_tokens WHERE expires_at < now() - interval '7 days'").execute(&mut *c).await?;
+    // Safety net: transcripts of opted-out calls (should already be gone).
+    sqlx::query("DELETE FROM call_transcripts t USING call_sessions cs WHERE t.call_session_id = cs.id AND cs.transcript_opt_out")
+        .execute(&mut *c)
+        .await?;
     // Calls that never reached a terminal state (lost callbacks) are closed so
     // they stop occupying capacity and cannot be resumed.
     sqlx::query(

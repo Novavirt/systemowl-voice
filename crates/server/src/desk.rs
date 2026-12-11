@@ -240,6 +240,24 @@ impl ServiceDesk for DbDesk {
         Ok(format!("CB-{}", &id.simple().to_string()[24..]))
     }
 
+    async fn check_usage(&self, org: OrgId) -> Result<UsageCheck, DeskError> {
+        let mut tx = self.state.db.tenant_tx(org).await.map_err(internal)?;
+        let o = orgs::get_org(&mut tx, org.0).await.map_err(internal)?.ok_or(DeskError::NotAvailable)?;
+        let limits = o.limits();
+        let (tokens, spend) = usage::today_totals(&mut tx).await.map_err(internal)?;
+        if tokens >= limits.max_daily_ai_tokens as f64 || spend >= limits.max_daily_estimated_spend_usd {
+            return Ok(UsageCheck::Exhausted);
+        }
+        let p = &self.state.cfg.platform_limits;
+        if p.any() {
+            let (active, ptokens, pspend) = usage::platform_totals(&mut tx).await.map_err(internal)?;
+            if !p.allows(active, ptokens, pspend, false) {
+                return Ok(UsageCheck::Exhausted);
+            }
+        }
+        Ok(UsageCheck::Allowed)
+    }
+
     async fn record_tool_execution(&self, r: ToolExecutionRecord) {
         let res: Result<(), systemowl_database::DbError> = async {
             let mut tx = self.state.db.tenant_tx(r.org_id).await?;
