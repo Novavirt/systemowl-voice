@@ -48,6 +48,29 @@ pub struct Config {
     /// Hosts that organizations may configure as custom provider endpoints.
     /// Empty (the default) disables custom endpoints entirely.
     pub outbound_endpoint_allowlist: Vec<String>,
+    /// Platform-wide limits across all organizations (hosted demo protection).
+    /// `None` = no platform-wide limit.
+    pub platform_limits: PlatformLimits,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PlatformLimits {
+    pub max_concurrent_calls: Option<i64>,
+    pub daily_ai_tokens: Option<f64>,
+    pub daily_spend_usd: Option<f64>,
+}
+
+impl PlatformLimits {
+    pub fn any(&self) -> bool {
+        self.max_concurrent_calls.is_some() || self.daily_ai_tokens.is_some() || self.daily_spend_usd.is_some()
+    }
+    /// Whether the given platform totals allow more AI work (and, when
+    /// `admitting`, another call).
+    pub fn allows(&self, active_calls: i64, tokens_today: f64, spend_today: f64, admitting: bool) -> bool {
+        !(admitting && self.max_concurrent_calls.is_some_and(|m| active_calls >= m)
+            || self.daily_ai_tokens.is_some_and(|m| tokens_today >= m)
+            || self.daily_spend_usd.is_some_and(|m| spend_today >= m))
+    }
 }
 
 impl std::fmt::Debug for Config {
@@ -148,6 +171,14 @@ impl Config {
             outbound_endpoint_allowlist: var("OUTBOUND_ENDPOINT_ALLOWLIST")
                 .map(|v| v.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect())
                 .unwrap_or_default(),
+            platform_limits: PlatformLimits {
+                max_concurrent_calls: var("PLATFORM_MAX_CONCURRENT_CALLS")
+                    .map(|v| v.parse())
+                    .transpose()
+                    .context("PLATFORM_MAX_CONCURRENT_CALLS")?,
+                daily_ai_tokens: var("PLATFORM_DAILY_AI_TOKENS").map(|v| v.parse()).transpose().context("PLATFORM_DAILY_AI_TOKENS")?,
+                daily_spend_usd: var("PLATFORM_DAILY_SPEND_USD").map(|v| v.parse()).transpose().context("PLATFORM_DAILY_SPEND_USD")?,
+            },
         })
     }
 
@@ -195,6 +226,7 @@ impl Config {
             demo_seed: false,
             demo_phone_number: None,
             outbound_endpoint_allowlist: vec![],
+            platform_limits: PlatformLimits::default(),
         }
     }
 }

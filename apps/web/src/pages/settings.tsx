@@ -9,7 +9,7 @@ import { ErrorState, Loading, PageHeader } from "@/components/states";
 
 const Limits = z.object({ max_concurrent_calls: z.number(), max_call_seconds: z.number(), max_calls_per_caller_per_hour: z.number(), max_daily_ai_tokens: z.number(), max_daily_estimated_spend_usd: z.number() });
 const OrgResp = z.object({
-  organization: z.object({ id: z.string(), name: z.string(), kind: z.string(), transcript_retention_days: z.number(), store_transcripts: z.boolean(), recording_enabled: z.boolean(), limits: Limits, is_demo: z.boolean(), transcript_notice: z.string() }).loose(),
+  organization: z.object({ id: z.string(), name: z.string(), kind: z.string(), transcript_retention_days: z.number(), store_transcripts: z.boolean(), recording_enabled: z.boolean(), limits: Limits, is_demo: z.boolean(), transcript_notice: z.string(), store_ai_summaries: z.boolean(), attach_summaries_to_tickets: z.boolean() }).loose(),
   role: z.string(),
   permissions: z.array(z.string()),
 });
@@ -36,7 +36,7 @@ export function SettingsPage() {
 function OrgSettings({ data, canEdit }: { data: z.infer<typeof OrgResp>; canEdit: boolean }) {
   const o = data.organization;
   const save = useOrgMutation("patch", "");
-  const [f, setF] = useState({ name: o.name, transcript_retention_days: o.transcript_retention_days, store_transcripts: o.store_transcripts, transcript_notice: o.transcript_notice, limits: o.limits });
+  const [f, setF] = useState({ name: o.name, transcript_retention_days: o.transcript_retention_days, store_transcripts: o.store_transcripts, transcript_notice: o.transcript_notice, store_ai_summaries: o.store_ai_summaries, attach_summaries_to_tickets: o.attach_summaries_to_tickets, limits: o.limits });
   const [ok, setOk] = useState(false);
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -55,7 +55,9 @@ function OrgSettings({ data, canEdit }: { data: z.infer<typeof OrgResp>; canEdit
             <Field label="Transcript retention (days)" hint="Transcripts are deleted automatically after this period."><Input type="number" min={0} max={3650} value={f.transcript_retention_days} onChange={(e) => setF({ ...f, transcript_retention_days: Number(e.target.value) })} /></Field>
             <div className="flex flex-col justify-end gap-2">
               <Checkbox label="Store call transcripts" checked={f.store_transcripts} onChange={(e) => setF({ ...f, store_transcripts: e.target.checked })} />
-              <p className="text-xs text-muted-foreground">Audio recording is not supported and stays disabled.</p>
+              <Checkbox label="Store AI call summaries (conversation-derived)" checked={f.store_ai_summaries} onChange={(e) => setF({ ...f, store_ai_summaries: e.target.checked })} />
+              <Checkbox label="Add call summaries to tickets created on the call" checked={f.attach_summaries_to_tickets} onChange={(e) => setF({ ...f, attach_summaries_to_tickets: e.target.checked })} />
+              <p className="text-xs text-muted-foreground">These are separate settings. If a caller opts out of transcription, that call only gets a metadata summary, with no conversation content. Audio recording isn't supported and stays disabled.</p>
             </div>
             <Field className="sm:col-span-3" label="Transcription notice" hint="Spoken right after the AI disclosure when transcripts are stored. Callers can opt out by saying &quot;don't transcribe&quot;; stored lines for that call are deleted.">
               <Input value={f.transcript_notice} onChange={(e) => setF({ ...f, transcript_notice: e.target.value })} />

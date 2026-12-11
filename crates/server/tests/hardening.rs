@@ -544,3 +544,283 @@ async fn audio_recording_cannot_be_enabled() {
         .await;
     assert!(r.is_err(), "recording must stay disabled until a consent workflow exists");
 }
+
+// ===========================================================================
+// Review 2 (2026-12-10): transcript privacy and usage enforcement
+// ===========================================================================
+
+async fn set_org(env: &Env, u: orgs::OrgSettingsUpdate) {
+    let mut tx = env.db.tenant_tx(OrgId(env.org)).await.unwrap();
+    orgs::update_org(&mut tx, env.org, &u).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+/// Run a call with a ticket created mid-call, then hang up and return
+/// (call id, summary json, content_derived, ai notes on tickets).
+async fn call_with_ticket(env: &Env, utterances: &[&str]) -> (Uuid, serde_json::Value, bool, Vec<String>) {
+    let call_sid = sid();
+    let (_, call) = incoming(env, &call_sid).await;
+    let call = call.unwrap();
+    let mut relay = connect(env, call).await.unwrap();
+    relay.setup(&call_sid, &env.caller, &env.number).await.unwrap();
+    for u in utterances {
+        relay.say(u).await.unwrap();
+    }
+    relay.hangup().await.unwrap();
+    for _ in 0..50 {
+        let mut tx = env.db.tenant_tx(OrgId(env.org)).await.unwrap();
+        let row: Option<(serde_json::Value, bool)> =
+            systemowl_database::sqlx::query_as("SELECT summary, content_derived FROM call_summaries WHERE call_session_id = $1")
+                .bind(call)
+                .fetch_optional(&mut *tx)
+                .await
+                .unwrap();
+        if let Some((summary, derived)) = row {
+            let notes: Vec<String> = systemowl_database::sqlx::query_scalar(
+                "SELECT n.body FROM ticket_notes n JOIN support_tickets t ON t.id = n.ticket_id
+                 WHERE t.source_call_id = $1 AND n.author_kind = 'ai_agent'",
+            )
+            .bind(call)
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+            return (call, summary, derived, notes);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("summary not saved");
+}
+
+fn ticket_script(summary_json: Option<&str>) -> MockAi {
+    let input = json!({"subject": "Bluebird VPN down", "description": "Project Bluebird VPN is down"});
+    let mut v = vec![
+        tool_call("t1", "create_support_ticket", input.clone()),
+        ChatMessage::assistant_text("Shall I open a ticket?"),
+        tool_call("t2", "create_support_ticket", input),
+        ChatMessage::assistant_text("Ticket created."),
+    ];
+    if let Some(j) = summary_json {
+        v.push(ChatMessage::assistant_text(j));
+    }
+    MockAi::scripted(v)
+}
+
+const AI_SUMMARY: &str = r#"{"issue":"Project Bluebird VPN down","caller":"Jane","steps_taken":["x"],"outcome":"ticket","tickets":[],"follow_up":"","sentiment":"neutral"}"#;
+
+#[tokio::test]
+async fn ai_summaries_follow_the_org_setting_independently_of_transcripts() {
+    let ai = ticket_script(None);
+    let Some(env) = setup(ai.clone()).await else { return eprintln!("TEST_DATABASE_URL not set; skipping") };
+    set_org(&env, orgs::OrgSettingsUpdate { store_ai_summaries: Some(false), ..Default::default() }).await;
+    let (_, summary, derived, notes) = call_with_ticket(&env, &["my Bluebird VPN is down, open a ticket", "yes"]).await;
+    assert!(!derived);
+    assert_eq!(summary["generated_by"], "metadata_only");
+    assert!(!summary.to_string().contains("Bluebird"), "{summary}");
+    // No summarization request was sent to the AI (4 scripted conversation requests only).
+    assert_eq!(ai.requests().len(), 4);
+    // Ticket documentation is a separate setting: still attached, metadata-only.
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0].starts_with("Metadata-only call summary") && !notes[0].contains("Bluebird"), "{}", notes[0]);
+}
+
+#[tokio::test]
+async fn ticket_summary_notes_follow_their_own_setting() {
+    let Some(env) = setup(ticket_script(Some(AI_SUMMARY))).await else { return eprintln!("TEST_DATABASE_URL not set; skipping") };
+    set_org(&env, orgs::OrgSettingsUpdate { attach_summaries_to_tickets: Some(false), ..Default::default() }).await;
+    let (_, summary, derived, notes) = call_with_ticket(&env, &["open a ticket please", "yes"]).await;
+    assert!(derived && summary["generated_by"] == "ai");
+    assert!(notes.is_empty(), "no summary note when ticket documentation is disabled");
+}
+
+#[tokio::test]
+async fn caller_opt_out_suppresses_conversation_derived_summaries() {
+    let ai = ticket_script(None);
+    let Some(env) = setup(ai.clone()).await else { return eprintln!("TEST_DATABASE_URL not set; skipping") };
+    let (call, summary, derived, notes) =
+        call_with_ticket(&env, &["don't transcribe this, my Bluebird VPN is down, open a ticket", "yes"]).await;
+    assert!(!derived, "{summary}");
+    assert!(!summary.to_string().contains("Bluebird"));
+    assert!(notes.iter().all(|n| !n.contains("Bluebird")));
+    assert_eq!(ai.requests().len(), 4, "no summarization request after opt-out");
+    let mut tx = env.db.tenant_tx(OrgId(env.org)).await.unwrap();
+    let n: i64 = systemowl_database::sqlx::query_scalar("SELECT count(*) FROM call_transcripts WHERE call_session_id = $1")
+        .bind(call)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+}
+
+#[tokio::test]
+async fn transcript_consent_is_enforced_by_the_database() {
+    let Some(env) = setup(MockAi::scripted(vec![])).await else { return eprintln!("TEST_DATABASE_URL not set; skipping") };
+    let (_, call) = incoming(&env, &sid()).await;
+    let call = call.unwrap();
+    let mut tx = env.db.tenant_tx(OrgId(env.org)).await.unwrap();
+    calls::add_transcript_line(&mut tx, env.org, call, 1, "caller", "before", false).await.unwrap();
+    // Setting the flag deletes stored lines (trigger)…
+    systemowl_database::sqlx::query("UPDATE call_sessions SET transcript_opt_out = true WHERE id = $1")
+        .bind(call)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    // …and any code path that inserts directly is refused (trigger).
+    systemowl_database::sqlx::query(
+        "INSERT INTO call_transcripts (id, organization_id, call_session_id, seq, speaker, text) VALUES ($1, $2, $3, 2, 'caller', 'after')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(env.org)
+    .bind(call)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    // The opt-out can't be reverted.
+    systemowl_database::sqlx::query("UPDATE call_sessions SET transcript_opt_out = false WHERE id = $1")
+        .bind(call)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let (n, opted): (i64, bool) = systemowl_database::sqlx::query_as(
+        "SELECT (SELECT count(*) FROM call_transcripts WHERE call_session_id = $1), transcript_opt_out FROM call_sessions WHERE id = $1",
+    )
+    .bind(call)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(n, 0);
+    assert!(opted);
+    tx.commit().await.unwrap();
+
+    // Organization-level `store_transcripts = false` is enforced the same way.
+    set_org(&env, orgs::OrgSettingsUpdate { store_transcripts: Some(false), ..Default::default() }).await;
+    let (_, call2) = incoming(&env, &sid()).await;
+    let mut tx = env.db.tenant_tx(OrgId(env.org)).await.unwrap();
+    calls::add_transcript_line(&mut tx, env.org, call2.unwrap(), 1, "caller", "x", false).await.unwrap();
+    let n: i64 = systemowl_database::sqlx::query_scalar("SELECT count(*) FROM call_transcripts WHERE call_session_id = $1")
+        .bind(call2.unwrap())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+}
+
+#[tokio::test]
+async fn summarization_usage_is_accounted() {
+    let Some(env) = setup(ticket_script(Some(AI_SUMMARY))).await else { return eprintln!("TEST_DATABASE_URL not set; skipping") };
+    let (call, _, derived, _) = call_with_ticket(&env, &["open a ticket", "yes"]).await;
+    assert!(derived);
+    let mut tx = env.db.tenant_tx(OrgId(env.org)).await.unwrap();
+    let (recorded_in, call_in): (f64, i64) = systemowl_database::sqlx::query_as(
+        "SELECT (SELECT coalesce(sum(quantity), 0)::float8 FROM usage_records WHERE call_session_id = $1 AND metric = 'ai_input_tokens'),
+                (SELECT ai_input_tokens FROM call_sessions WHERE id = $1)",
+    )
+    .bind(call)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    // 4 conversation requests + 1 summary request, all recorded and totalled.
+    let reqs: i64 = systemowl_database::sqlx::query_scalar(
+        "SELECT count(*) FROM usage_records WHERE call_session_id = $1 AND metric = 'ai_input_tokens'",
+    )
+    .bind(call)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(reqs, 5);
+    assert_eq!(recorded_in as i64, call_in, "call totals include the summary");
+}
+
+#[tokio::test]
+async fn daily_limit_reached_during_a_call_hands_off_to_the_support_team() {
+    let Some(env) = setup(MockAi::scripted(vec![ChatMessage::assistant_text("Hi."), ChatMessage::assistant_text("never")])).await else {
+        return eprintln!("TEST_DATABASE_URL not set; skipping");
+    };
+    let call_sid = sid();
+    let (_, call) = incoming(&env, &call_sid).await;
+    let call = call.unwrap();
+    let mut relay = connect(&env, call).await.unwrap();
+    relay.setup(&call_sid, &env.caller, &env.number).await.unwrap();
+    relay.say("hello").await.unwrap();
+    // Another call consumed today's allowance meanwhile.
+    {
+        let mut tx = env.db.tenant_tx(OrgId(env.org)).await.unwrap();
+        systemowl_database::repo::usage::record(&mut tx, env.org, None, "ai_input_tokens", 1e12, "anthropic", "m").await.unwrap();
+        tx.commit().await.unwrap();
+    }
+    let r = relay.say("one more question").await.unwrap();
+    assert!(r.text.contains("support team"), "{}", r.text);
+    assert!(r.end.is_some(), "AI session ended");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The <Connect action> callback hands the caller to a human or a callback (never just hangs up).
+    let p: Vec<(String, String)> =
+        [("CallSid", call_sid.as_str()), ("SessionStatus", "ended")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+    let (_, twiml) = post_signed(&env.base, &format!("/twilio/connect-action?call={call}"), &p).await;
+    assert!(twiml.contains("<Dial") || twiml.contains("callback"), "{twiml}");
+}
+
+#[tokio::test]
+async fn platform_limits_protect_the_hosted_demo() {
+    let Some(url) = db_url() else { return eprintln!("TEST_DATABASE_URL not set; skipping") };
+    // Concurrency across organizations.
+    let Some(env) = setup_with(MockAi::scripted(vec![]), true, |c| {
+        c.platform_limits.max_concurrent_calls = Some(1);
+    })
+    .await
+    else {
+        return;
+    };
+    // Another tenant already has a live call.
+    let db = Db::connect(&url, 2).await.unwrap();
+    let (other, _, _) = seed_org(&db, true).await;
+    let other_call = {
+        let mut tx = db.tenant_tx(OrgId(other)).await.unwrap();
+        let id = calls::create_call(
+            &mut tx,
+            &calls::NewCall {
+                id: Uuid::now_v7(),
+                org: other,
+                agent_id: None,
+                agent_version_id: None,
+                number_id: None,
+                provider: "twilio",
+                provider_call_id: &sid(),
+                from: "+15550000001",
+                to: "+15550000002",
+                status: "in_progress",
+            },
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        id
+    };
+    let (body, call) = incoming(&env, &sid()).await;
+    assert!(call.is_none(), "platform-wide concurrency must reject: {body}");
+    // Restore: close the other call; a platform spend cap now blocks instead.
+    {
+        let mut tx = db.tenant_tx(OrgId(other)).await.unwrap();
+        calls::set_status(&mut tx, other_call, "completed", None).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+    let Some(env2) = setup_with(MockAi::scripted(vec![]), true, |c| c.platform_limits.daily_spend_usd = Some(0.0)).await else { return };
+    let (body, call) = incoming(&env2, &sid()).await;
+    assert!(call.is_none(), "platform spend cap must reject: {body}");
+    assert!(!body.contains("platform") && !body.contains("limit"), "no internal details spoken: {body}");
+}
+
+#[tokio::test]
+async fn judge_contacts_can_only_be_added_to_the_demo_tenant() {
+    let Some(env) = setup(MockAi::scripted(vec![])).await else { return eprintln!("TEST_DATABASE_URL not set; skipping") };
+    // Seed (idempotent) the synthetic demo tenant and add a judge.
+    systemowl_server::demo::seed(&env.state).await.unwrap();
+    let phone = unique_number();
+    let id = systemowl_server::demo::add_demo_contact(&env.state, &phone, "judge@example.com", "Judge", "One").await.unwrap();
+    let demo = systemowl_server::demo::demo_org_id(&env.db).await.unwrap().unwrap();
+    let mut tx = env.db.tenant_tx(OrgId(demo)).await.unwrap();
+    let c = directory::get_contact(&mut tx, id).await.unwrap().unwrap();
+    assert_eq!(c.customer_name, "Northstar Manufacturing");
+    // Duplicate phone refused (caller ID must stay unambiguous).
+    assert!(systemowl_server::demo::add_demo_contact(&env.state, &phone, "j2@example.com", "J", "Two").await.is_err());
+    // Bad input refused.
+    assert!(systemowl_server::demo::add_demo_contact(&env.state, "12345", "judge@example.com", "J", "X").await.is_err());
+}

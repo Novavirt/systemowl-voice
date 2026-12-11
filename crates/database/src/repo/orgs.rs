@@ -31,10 +31,14 @@ pub struct OrgRow {
     pub is_demo: bool,
     /// Spoken after the AI disclosure when transcripts are stored.
     pub transcript_notice: String,
+    /// Store AI-generated, conversation-derived call summaries.
+    pub store_ai_summaries: bool,
+    /// Add the call summary as an internal note on tickets created during the call.
+    pub attach_summaries_to_tickets: bool,
     pub created_at: DateTime<Utc>,
 }
 
-const ORG_COLS: &str = "id, name, slug, kind, ticketing_mode, rmm_mode, transcript_retention_days, store_transcripts, recording_enabled, limits, branding, default_schedule_id, default_escalation_policy_id, is_demo, transcript_notice, created_at";
+const ORG_COLS: &str = "id, name, slug, kind, ticketing_mode, rmm_mode, transcript_retention_days, store_transcripts, recording_enabled, limits, branding, default_schedule_id, default_escalation_policy_id, is_demo, transcript_notice, store_ai_summaries, attach_summaries_to_tickets, created_at";
 
 /// Usage limits configurable per organization (stored in `organizations.limits`).
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -95,6 +99,8 @@ pub struct OrgSettingsUpdate {
     pub transcript_retention_days: Option<i32>,
     pub store_transcripts: Option<bool>,
     pub transcript_notice: Option<String>,
+    pub store_ai_summaries: Option<bool>,
+    pub attach_summaries_to_tickets: Option<bool>,
     pub limits: Option<OrgLimits>,
     #[schema(value_type = Option<Object>)]
     pub branding: Option<serde_json::Value>,
@@ -117,6 +123,8 @@ pub async fn update_org(c: &mut Conn, id: Uuid, u: &OrgSettingsUpdate) -> DbResu
             default_schedule_id = coalesce($9, default_schedule_id),
             default_escalation_policy_id = coalesce($10, default_escalation_policy_id),
             transcript_notice = coalesce($11, transcript_notice),
+            store_ai_summaries = coalesce($12, store_ai_summaries),
+            attach_summaries_to_tickets = coalesce($13, attach_summaries_to_tickets),
             updated_at = now()
          WHERE id = $1 RETURNING {ORG_COLS}"
     )))
@@ -131,6 +139,8 @@ pub async fn update_org(c: &mut Conn, id: Uuid, u: &OrgSettingsUpdate) -> DbResu
     .bind(u.default_schedule_id)
     .bind(u.default_escalation_policy_id)
     .bind(&u.transcript_notice)
+    .bind(u.store_ai_summaries)
+    .bind(u.attach_summaries_to_tickets)
     .fetch_one(c)
     .await
     .map_err(DbError::from_sqlx)

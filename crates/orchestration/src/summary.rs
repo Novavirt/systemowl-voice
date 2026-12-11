@@ -21,9 +21,32 @@ pub struct CallSummary {
     pub follow_up: String,
     #[serde(default)]
     pub sentiment: String,
-    /// `ai` or `deterministic`.
+    /// `ai`, `deterministic`, or `metadata_only`.
     #[serde(default)]
     pub generated_by: String,
+    /// Whether any field was derived from conversation content (what the
+    /// caller or agent said). `false` for metadata-only summaries.
+    #[serde(default)]
+    pub content_derived: bool,
+}
+
+/// What a summary may contain, decided from privacy settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SummaryPolicy {
+    /// Conversation-derived summary (AI, with deterministic fallback).
+    Full,
+    /// Call metadata only: outcome, ticket references, verification level,
+    /// tool counts. No caller or agent speech is read or stored, and no AI
+    /// request is made.
+    MetadataOnly,
+}
+
+impl SummaryPolicy {
+    /// Caller opt-out or an organization disabling AI summaries both force
+    /// metadata-only summaries.
+    pub fn decide(store_ai_summaries: bool, caller_opted_out: bool) -> Self {
+        if store_ai_summaries && !caller_opted_out { SummaryPolicy::Full } else { SummaryPolicy::MetadataOnly }
+    }
 }
 
 /// Render the conversation as plain text (no opaque blocks, tool payloads summarised).
@@ -46,6 +69,36 @@ pub fn render_transcript(outcome: &CallOutcome) -> String {
     redact_text(&out)
 }
 
+fn outcome_text(outcome: &CallOutcome) -> String {
+    match &outcome.end {
+        Some(SessionEnd::Transfer { .. }) => "Transferred to a technician".into(),
+        Some(SessionEnd::Hangup { .. }) => "Call ended by the agent".into(),
+        Some(SessionEnd::MaxDuration) => "Call reached maximum duration".into(),
+        Some(SessionEnd::BudgetExceeded) => "Call reached its usage limit; handed to the support team".into(),
+        Some(SessionEnd::ProviderFailure) => "AI provider failure; fallback applied".into(),
+        None => "Caller disconnected".into(),
+    }
+}
+
+/// Metadata-only summary: contains no conversation content.
+pub fn metadata_only(outcome: &CallOutcome) -> CallSummary {
+    let st = &outcome.state;
+    CallSummary {
+        issue: "Not retained (privacy setting or caller opt-out)".into(),
+        caller: match &st.caller {
+            Some(c) => format!("{} {} ({}), {}", c.first_name, c.last_name, c.customer_name, st.verification.as_str()),
+            None => format!("Unknown caller ({})", systemowl_domain::redact::mask_phone(&st.caller_phone)),
+        },
+        steps_taken: vec![format!("{} tool calls ({} failed)", st.stats.tool_calls, st.stats.failed_tool_calls)],
+        outcome: outcome_text(outcome),
+        tickets: st.stats.tickets_created.clone(),
+        follow_up: if st.stats.tickets_created.is_empty() { "Review call; no ticket was created.".into() } else { String::new() },
+        sentiment: String::new(),
+        generated_by: "metadata_only".into(),
+        content_derived: false,
+    }
+}
+
 pub fn deterministic(outcome: &CallOutcome) -> CallSummary {
     let st = &outcome.state;
     let first_caller_text = outcome
@@ -62,10 +115,7 @@ pub fn deterministic(outcome: &CallOutcome) -> CallSummary {
     let outcome_text = match &outcome.end {
         Some(SessionEnd::Transfer { reason, .. }) => format!("Transferred to technician: {reason}"),
         Some(SessionEnd::Hangup { reason }) => format!("Call ended: {reason}"),
-        Some(SessionEnd::MaxDuration) => "Call reached maximum duration".into(),
-        Some(SessionEnd::BudgetExceeded) => "Call reached AI usage budget".into(),
-        Some(SessionEnd::ProviderFailure) => "AI provider failure; fallback applied".into(),
-        None => "Caller disconnected".into(),
+        _ => self::outcome_text(outcome),
     };
     CallSummary {
         issue: redact_text(&first_caller_text.chars().take(300).collect::<String>()),
@@ -76,6 +126,7 @@ pub fn deterministic(outcome: &CallOutcome) -> CallSummary {
         follow_up: if st.stats.tickets_created.is_empty() { "Review call; no ticket was created.".into() } else { String::new() },
         sentiment: "neutral".into(),
         generated_by: "deterministic".into(),
+        content_derived: true,
     }
 }
 
@@ -85,39 +136,47 @@ fn extract_json(text: &str) -> Option<&str> {
     (end > start).then(|| &text[start..=end])
 }
 
-/// Generate an AI summary, falling back to a deterministic summary on failure.
-pub async fn summarize(ai: &dyn AiProvider, model: &str, outcome: &CallOutcome) -> CallSummary {
+/// Generate a summary according to `policy`. Returns the summary and the AI
+/// usage it consumed (zero when no AI request was made) so callers can account
+/// for it. Falls back to a deterministic summary on any AI failure.
+pub async fn summarize(ai: &dyn AiProvider, model: &str, outcome: &CallOutcome, policy: SummaryPolicy) -> (CallSummary, Usage) {
+    if policy == SummaryPolicy::MetadataOnly {
+        return (metadata_only(outcome), Usage::default());
+    }
     let fallback = deterministic(outcome);
     let transcript = render_transcript(outcome);
     if transcript.trim().is_empty() {
-        return fallback;
+        return (fallback, Usage::default());
     }
     let req = ChatRequest {
         model: model.to_string(),
         system: SUMMARY_PROMPT.to_string(),
         messages: vec![ChatMessage::user_text(format!("<transcript>\n{transcript}\n</transcript>"))],
         tools: vec![],
-        max_tokens: 4096,
+        max_tokens: 2048,
         effort: Some("low".into()),
         timeout: Duration::from_secs(60),
     };
-    let Ok(mut stream) = ai.stream(req).await else { return fallback };
+    let mut usage = Usage::default();
+    let Ok(mut stream) = ai.stream(req).await else { return (fallback, usage) };
     let mut text = String::new();
     while let Some(ev) = stream.next().await {
         match ev {
             Ok(AiEvent::TextDelta(t)) => text.push_str(&t),
+            Ok(AiEvent::Usage(u)) => usage.add(&u),
             Ok(AiEvent::Done(_)) => break,
-            Err(_) => return fallback,
+            Err(_) => return (fallback, usage),
             _ => {}
         }
     }
     match extract_json(&text).and_then(|j| serde_json::from_str::<CallSummary>(j).ok()) {
         Some(mut s) => {
             s.generated_by = "ai".into();
+            s.content_derived = true;
             // Tickets are authoritative from call state, not the model.
             s.tickets = fallback.tickets;
-            s
+            (s, usage)
         }
-        None => fallback,
+        None => (fallback, usage),
     }
 }

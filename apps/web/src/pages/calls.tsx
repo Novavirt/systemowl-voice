@@ -116,6 +116,7 @@ export function CallDetailPage() {
               <Row k="Interruptions">{c.interruptions}</Row>
             </CardContent>
           </Card>
+          <LatencyCard events={c.events} />
           <Card>
             <CardHeader><CardTitle>Tool executions</CardTitle></CardHeader>
             <CardContent>
@@ -142,6 +143,32 @@ export function CallDetailPage() {
         </div>
       </div>
     </>
+  );
+}
+
+const TurnMetric = z.object({ first_token_ms: z.number().nullable(), total_ms: z.number(), ai_requests: z.number(), tool_ms: z.number() });
+
+function percentile(sorted: number[], p: number) {
+  if (sorted.length === 0) return null;
+  return sorted[Math.min(sorted.length - 1, Math.floor((p / 100) * sorted.length))]!;
+}
+
+function LatencyCard({ events }: { events: { kind: string; data: unknown }[] }) {
+  const turns = events.filter((e) => e.kind === "turn_metrics").map((e) => TurnMetric.safeParse(e.data)).filter((r) => r.success).map((r) => r.data!);
+  if (turns.length === 0) return null;
+  const ttft = turns.map((t) => t.first_token_ms).filter((v): v is number => v != null).sort((a, b) => a - b);
+  const fmt = (v: number | null) => (v == null ? "—" : `${v} ms`);
+  return (
+    <Card>
+      <CardHeader><CardTitle>Response latency (server-side)</CardTitle></CardHeader>
+      <CardContent className="grid gap-2 text-sm">
+        <Row k="Turns">{turns.length}</Row>
+        <Row k="First token, median">{fmt(percentile(ttft, 50))}</Row>
+        <Row k="First token, p95">{fmt(percentile(ttft, 95))}</Row>
+        <Row k="Slowest turn">{fmt(Math.max(...turns.map((t) => t.total_ms)))}</Row>
+        <p className="text-xs text-muted-foreground">Measured from the end of the caller's utterance to the first streamed token. Twilio speech recognition and text-to-speech add to what the caller actually experiences.</p>
+      </CardContent>
+    </Card>
   );
 }
 

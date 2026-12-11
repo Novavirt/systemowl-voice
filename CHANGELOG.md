@@ -6,6 +6,33 @@ SemVer.
 
 ## [Unreleased] — 0.1.0
 
+### Privacy and usage (review 2, 2026-12-10)
+Details: `docs/security-model.md#review-2-findings-2026-12-10-and-fixes` (F17–F25). Each item has a regression test.
+- A transcript opt-out now suppresses conversation-derived summaries. Only a
+  metadata-only summary is stored, and no AI summarization request is made
+  (F17).
+- New independent org settings: `store_ai_summaries` and
+  `attach_summaries_to_tickets`, separate from `store_transcripts`. Both are
+  exposed in Settings (F18).
+- Opt-out persistence is retried and logged, re-applied at call end, and
+  purged by the retention job. It no longer fails silently (F19).
+- Database triggers enforce transcript consent: refused inserts, deletion on
+  opt-out, and an opt-out that can't be reverted (F20).
+- Daily org limits are re-checked before every AI request mid-call and fail
+  closed. Exhaustion hands the caller to a human or a callback (F21).
+  Published agents need a finite per-call token budget (F22).
+- Platform-wide limits for the hosted demo: `PLATFORM_MAX_CONCURRENT_CALLS`,
+  `PLATFORM_DAILY_AI_TOKENS`, `PLATFORM_DAILY_SPEND_USD` (F23).
+- Post-call summarization usage is recorded and included in call totals (F24).
+- Verified that provider error details never reach callers (F25).
+- Per-turn latency instrumentation (`turn_metrics` call events, a latency card
+  on the call detail page, SQL for p50/p95) for the live test.
+- `systemowl-voice add-demo-contact`: register judges in the synthetic demo
+  tenant only.
+- Migration `0003_privacy_usage.sql`.
+- `docs/hackathon/requirements-checklist.md` updated with the official rules
+  as confirmed by the project owner.
+
 ### Security (production-hardening review, 2026-12-09)
 Each item has a regression test. Details: `docs/security-model.md#review-findings-2026-12-09-and-fixes`.
 - The platform Anthropic key is no longer sent to organization-configured

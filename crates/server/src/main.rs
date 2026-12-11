@@ -6,6 +6,8 @@
 //!   seed-demo                Create the synthetic demonstration tenant
 //!   create-user EMAIL NAME [--platform-admin] [--demo-member]
 //!                            Create a user; password read from SYSTEMOWL_NEW_PASSWORD
+//!   add-demo-contact PHONE EMAIL FIRST LAST
+//!                            Register a judge/tester in the synthetic demo tenant
 //!   gen-key                  Print a new base64 master encryption key
 //!   retention                Run the retention job once
 
@@ -28,7 +30,7 @@ async fn main() -> Result<()> {
     }
     if matches!(cmd, "help" | "--help" | "-h") {
         println!(
-            "usage: systemowl-voice [serve|migrate|seed-demo|create-user EMAIL NAME [--platform-admin] [--demo-member]|gen-key|retention]"
+            "usage: systemowl-voice [serve|migrate|seed-demo|create-user EMAIL NAME [--platform-admin] [--demo-member]|add-demo-contact PHONE EMAIL FIRST LAST|gen-key|retention]"
         );
         return Ok(());
     }
@@ -79,6 +81,12 @@ async fn main() -> Result<()> {
             Ok(())
         }
         "create-user" => create_user(&state, &args[1..]).await,
+        "add-demo-contact" => {
+            let a = |i: usize| args.get(i).cloned().ok_or_else(|| anyhow::anyhow!("usage: add-demo-contact PHONE EMAIL FIRST LAST"));
+            let id = systemowl_server::demo::add_demo_contact(&state, &a(1)?, &a(2)?, &a(3)?, &a(4)?).await?;
+            println!("demo contact created: {id}");
+            Ok(())
+        }
         "retention" => {
             let mut tx = db.system_tx("retention (cli)").await?;
             let r = systemowl_database::repo::usage::apply_retention(&mut tx).await?;
