@@ -29,13 +29,37 @@ observing it.
 - [ ] Optional: run the opt-in provider test first:
       `SYSTEMOWL_LIVE_TESTS=1 ANTHROPIC_API_KEY=… cargo test -p systemowl-ai-anthropic live -- --ignored`.
 
+## Latency measurement method
+Each caller turn records a `turn_metrics` call event:
+- `first_token_ms`: utterance accepted → first token sent to Twilio.
+- `ai_first_token_ms`: time to first token for each AI request.
+- `total_ms`, `tool_ms`.
+
+The call detail page shows the median and p95 under "Response latency".
+Aggregate across calls with:
+```sql
+SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY (data->>'first_token_ms')::int) AS p50_ms,
+       percentile_cont(0.95) WITHIN GROUP (ORDER BY (data->>'first_token_ms')::int) AS p95_ms, count(*)
+FROM call_events WHERE kind = 'turn_metrics' AND data->>'first_token_ms' IS NOT NULL;
+```
+End-to-end latency as the caller hears it, from when they stop talking to
+when audio starts, adds Twilio's end-of-speech detection and TTS. Measure it
+on a phone recording of the call: the gap between the end of the caller's
+speech and the start of the agent's audio, over at least 10 turns.
+
+**Local baseline (2026-12-10, debug build, mock AI, real HTTP/WebSocket +
+PostgreSQL, call simulator):** `first_token_ms` 2–3 ms and `total_ms` 2–4 ms
+over 3 turns. This is server overhead only, including the per-turn usage
+check, and is **not** representative of Claude or Twilio latency.
+
 ## 1. Connection, disclosure, latency
 | # | Action | Expected | Evidence |
 |---|---|---|---|
 | 1.1 | Call the number from the tester phone | The greeting plays in full and includes the AI disclosure and transcription notice. It can't be interrupted | Recording/notes |
 | 1.2 | Admin UI → Calls | The new call shows `in_progress`. Events: `relay_connected` | Screenshot |
 | 1.3 | Server logs | No `rejected Twilio webhook` or `rejected ConversationRelay WebSocket` warnings. **This confirms the WebSocket signature assumption** in `external-apis.md` | Log excerpt |
-| 1.4 | Say "My VPN won't connect" | First audio starts in under 2 s. Note the measured latency | Stopwatch |
+| 1.4 | Say "My VPN won't connect" | Record `first_token_ms` from the call detail page, and the gap the caller hears from the recording. Target: audio within about 2 s | `turn_metrics` event + recording |
+| 1.5 | After 10+ turns across test calls, run the SQL above | Record p50 and p95 | Query output |
 
 ## 2. Interruption
 | # | Action | Expected |
@@ -72,16 +96,30 @@ observing it.
 | 5.4 | Mark the destination unavailable in the UI, then request a technician | The agent offers a callback and does not attempt a transfer |
 | 5.5 | Outside business hours (or with a temporary closure), ask for a human | The after-hours rule applies: a callback, not a transfer |
 
+## 5b. Usage limits mid-call
+| # | Action | Expected |
+|---|---|---|
+| 5b.1 | During a call, lower the org's daily token limit below today's usage (Settings), then keep talking | On the next turn the agent says it's getting the support team, and the transfer or callback fallback runs. No limit details are spoken |
+
 ## 6. Transcript consent
 | # | Action | Expected |
 |---|---|---|
 | 6.1 | Mid-call, say "please don't transcribe this call" | The agent confirms. Event `transcript_opt_out` is recorded. The transcript is empty, both earlier and later lines |
 | 6.2 | Settings: turn off "Store call transcripts" and call again | The greeting omits the transcription notice. No transcript is stored |
+| 6.3 | After 6.1, open the call's summary and any ticket it created | The summary is **metadata-only** (`generated_by: metadata_only`, no conversation content). Any ticket note says "Metadata-only call summary" |
+| 6.4 | Turn off "Store AI call summaries" and call again | Metadata-only summary even without an opt-out. The transcript still follows its own setting |
+
+## 6b. Judge access (synthetic data only)
+| # | Action | Expected |
+|---|---|---|
+| 6b.1 | `systemowl-voice add-demo-contact +1JUDGEPHONE judge@example.com Judge One` | The contact is created under the synthetic "Northstar Manufacturing" in the **demo** tenant only |
+| 6b.2 | Judge calls from that phone and verifies by email | Sees only synthetic tickets and devices, with the "demonstration data" disclosure |
+| 6b.3 | Call from an unregistered phone | Anonymous flow: intake ticket, hours, escalation. No account data |
 
 ## 7. Provider failure handling
 | # | Action | Expected |
 |---|---|---|
-| 7.1 | Temporarily set an invalid org BYOK key (or revoke the test key) and call | The agent apologizes. On the second failure it says it is getting the support team. `<Connect action>` dials an available destination or logs a callback |
+| 7.1 | Temporarily set an invalid org BYOK key (or revoke the test key) and call | The agent apologizes with a generic phrase. **No error text, status code, URL, or key fragment is spoken.** On the second failure it says it is getting the support team. `<Connect action>` dials an available destination or logs a callback |
 | 7.2 | Restore the key and call again | Normal operation |
 | 7.3 | Stop the app container during a call | Twilio ends the relay. `connect-action` runs the fallback or the call ends cleanly. Calls stuck in `in_progress` are closed by the retention job |
 

@@ -50,6 +50,14 @@ pub enum CodeCheck {
     Unavailable,
 }
 
+/// Result of a mid-call usage check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageCheck {
+    Allowed,
+    /// An organization or platform daily limit has been reached.
+    Exhausted,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KnowledgeHit {
     pub article_id: ArticleId,
@@ -141,4 +149,10 @@ pub trait ServiceDesk: Send + Sync {
     ) -> Result<String, DeskError>;
 
     async fn record_tool_execution(&self, record: ToolExecutionRecord);
+
+    /// Re-check daily usage limits before each AI request. Implementations
+    /// must return an error (treated as exhausted) when limits can't be read.
+    async fn check_usage(&self, _org: OrgId) -> Result<UsageCheck, DeskError> {
+        Ok(UsageCheck::Allowed)
+    }
 }

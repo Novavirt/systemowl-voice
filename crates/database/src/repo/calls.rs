@@ -97,6 +97,8 @@ pub struct CallCompletion<'a> {
     pub tool_calls: i32,
     pub interruptions: i32,
     pub transcript_retention_days: Option<i32>,
+    /// The caller opted out of transcription (sticky; triggers deletion).
+    pub transcript_opt_out: bool,
 }
 
 pub async fn complete_ai_session(c: &mut Conn, id: Uuid, d: &CallCompletion<'_>) -> DbResult<()> {
@@ -104,7 +106,8 @@ pub async fn complete_ai_session(c: &mut Conn, id: Uuid, d: &CallCompletion<'_>)
         "UPDATE call_sessions SET status = $2, outcome = $3, end_reason = $4, escalation = coalesce($5, escalation),
             customer_id = $6, contact_id = $7, verification_level = $8,
             ai_input_tokens = $9, ai_output_tokens = $10, tool_calls = $11, interruptions = $12,
-            transcript_expires_at = CASE WHEN $13::int IS NULL THEN NULL ELSE now() + make_interval(days => $13::int) END
+            transcript_expires_at = CASE WHEN $13::int IS NULL THEN NULL ELSE now() + make_interval(days => $13::int) END,
+            transcript_opt_out = transcript_opt_out OR $14
          WHERE id = $1",
     )
     .bind(id)
@@ -120,6 +123,7 @@ pub async fn complete_ai_session(c: &mut Conn, id: Uuid, d: &CallCompletion<'_>)
     .bind(d.tool_calls)
     .bind(d.interruptions)
     .bind(d.transcript_retention_days)
+    .bind(d.transcript_opt_out)
     .execute(c)
     .await?;
     Ok(())
@@ -190,16 +194,25 @@ pub async fn add_transcript_line(
     Ok(())
 }
 
-pub async fn save_summary(c: &mut Conn, org: Uuid, call: Uuid, summary: &serde_json::Value, by: &str) -> DbResult<()> {
+pub async fn save_summary(
+    c: &mut Conn,
+    org: Uuid,
+    call: Uuid,
+    summary: &serde_json::Value,
+    by: &str,
+    content_derived: bool,
+) -> DbResult<()> {
     sqlx::query(
-        "INSERT INTO call_summaries (id, organization_id, call_session_id, summary, generated_by) VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (call_session_id) DO UPDATE SET summary = EXCLUDED.summary, generated_by = EXCLUDED.generated_by",
+        "INSERT INTO call_summaries (id, organization_id, call_session_id, summary, generated_by, content_derived) VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT (call_session_id) DO UPDATE SET summary = EXCLUDED.summary, generated_by = EXCLUDED.generated_by,
+            content_derived = EXCLUDED.content_derived",
     )
     .bind(Uuid::now_v7())
     .bind(org)
     .bind(call)
     .bind(summary)
     .bind(by)
+    .bind(content_derived)
     .execute(c)
     .await?;
     Ok(())
@@ -406,6 +419,14 @@ pub async fn lock_admission(c: &mut Conn, org: Uuid) -> DbResult<()> {
     Ok(())
 }
 
+/// Serialize admission platform-wide (only taken when platform-wide limits are
+/// configured, e.g. the hosted demonstration environment). Always acquired
+/// *before* the per-org lock to avoid lock-order inversions.
+pub async fn lock_platform_admission(c: &mut Conn) -> DbResult<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('systemowl:admission:platform', 0))").execute(c).await?;
+    Ok(())
+}
+
 /// Calls occupying capacity: connected calls (bounded by the 2 h maximum call
 /// length) plus calls that were admitted in the last 2 minutes and are still
 /// waiting for their relay connection.
@@ -435,10 +456,14 @@ pub async fn claim_relay(c: &mut Conn, id: Uuid, session_id: &str) -> DbResult<b
         == 1)
 }
 
-/// Record a caller's transcript opt-out and delete stored transcript lines.
-pub async fn opt_out_transcript(c: &mut Conn, id: Uuid) -> DbResult<u64> {
+/// Record a caller's transcript opt-out. Setting the flag deletes stored
+/// lines in the same transaction (trigger), and the insert trigger blocks new
+/// ones. The explicit delete is belt-and-braces. Returns lines remaining
+/// (must be 0).
+pub async fn opt_out_transcript(c: &mut Conn, id: Uuid) -> DbResult<i64> {
     sqlx::query("UPDATE call_sessions SET transcript_opt_out = true WHERE id = $1").bind(id).execute(&mut *c).await?;
-    Ok(sqlx::query("DELETE FROM call_transcripts WHERE call_session_id = $1").bind(id).execute(c).await?.rows_affected())
+    sqlx::query("DELETE FROM call_transcripts WHERE call_session_id = $1").bind(id).execute(&mut *c).await?;
+    Ok(sqlx::query_scalar("SELECT count(*) FROM call_transcripts WHERE call_session_id = $1").bind(id).fetch_one(c).await?)
 }
 
 pub fn is_terminal(status: &str) -> bool {

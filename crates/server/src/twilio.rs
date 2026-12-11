@@ -104,6 +104,11 @@ enum Admission {
 async fn admit(state: &AppState, route: &telephony::Route, call_sid: &str, from: &str, to: &str) -> anyhow::Result<Admission> {
     let org = route.organization_id;
     let mut tx = state.db.tenant_tx(OrgId(org)).await?;
+    let platform = &state.cfg.platform_limits;
+    if platform.any() {
+        // Lock order: platform before org (all admissions take them in this order).
+        calls::lock_platform_admission(&mut tx).await?;
+    }
     calls::lock_admission(&mut tx, org).await?;
     let org_row = orgs::get_org(&mut tx, org).await?.ok_or_else(|| anyhow::anyhow!("organization missing"))?;
 
@@ -133,6 +138,12 @@ async fn admit(state: &AppState, route: &telephony::Route, call_sid: &str, from:
     let active = calls::active_call_count(&mut tx).await?;
     let recent = calls::recent_calls_from(&mut tx, from).await?;
     let (tokens_today, spend_today) = usage::today_totals(&mut tx).await?;
+    let platform_ok = if platform.any() {
+        let (p_active, p_tokens, p_spend) = usage::platform_totals(&mut tx).await?;
+        platform.allows(p_active, p_tokens, p_spend, true)
+    } else {
+        true
+    };
 
     let rejection: Option<(&str, &'static str)> = if published.is_none() {
         Some(("no_published_agent", "This support line is not available right now. Please try again later."))
@@ -140,6 +151,8 @@ async fn admit(state: &AppState, route: &telephony::Route, call_sid: &str, from:
         Some(("concurrency_limit", "All of our lines are busy. Please try again in a few minutes."))
     } else if recent >= i64::from(limits.max_calls_per_caller_per_hour) {
         Some(("caller_rate_limit", "We've received several calls from this number recently. Please try again later."))
+    } else if !platform_ok {
+        Some(("platform_limit", "Our automated assistant is unavailable right now. Please contact support by email or try again later."))
     } else if tokens_today >= limits.max_daily_ai_tokens as f64 || spend_today >= limits.max_daily_estimated_spend_usd {
         Some(("daily_usage_limit", "Our automated assistant is unavailable right now. Please contact support by email or try again later."))
     } else {
@@ -395,10 +408,18 @@ async fn run_relay(state: AppState, call: calls::CallRef, socket: WebSocket) -> 
                     }
                 }
                 EngineOutput::TranscriptOptOut => {
+                    // In-memory guard first (no further writes from this task),
+                    // then the durable flag; the DB triggers delete stored lines
+                    // and refuse new ones. Retried; finalize re-applies it.
                     opted_out = true;
+                    if let Err(e) = apply_opt_out(&writer_state, org, call_id).await {
+                        tracing::error!(call = %call_id, error = %e, "transcript opt-out could not be persisted yet; will retry at call end");
+                    }
+                }
+                EngineOutput::TurnMetrics(m) => {
                     if let Ok(mut tx) = writer_state.db.tenant_tx(org).await {
-                        let deleted = calls::opt_out_transcript(&mut tx, call_id).await.unwrap_or(0);
-                        let _ = calls::add_event(&mut tx, org.0, call_id, "transcript_opt_out", json!({"lines_deleted": deleted})).await;
+                        let _ =
+                            calls::add_event(&mut tx, org.0, call_id, "turn_metrics", serde_json::to_value(&m).unwrap_or_default()).await;
                         let _ = tx.commit().await;
                     }
                 }
@@ -503,6 +524,34 @@ async fn run_relay(state: AppState, call: calls::CallRef, socket: WebSocket) -> 
     Ok(())
 }
 
+/// Persist a caller's transcript opt-out, retrying transient failures. Each
+/// failure is logged (with the call ID only, never content).
+async fn apply_opt_out(state: &AppState, org: OrgId, call: Uuid) -> anyhow::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..3u32 {
+        let r: anyhow::Result<()> = async {
+            let mut tx = state.db.tenant_tx(org).await?;
+            let remaining = calls::opt_out_transcript(&mut tx, call).await?;
+            if remaining != 0 {
+                anyhow::bail!("{remaining} transcript lines remained after deletion");
+            }
+            calls::add_event(&mut tx, org.0, call, "transcript_opt_out", json!({"attempt": attempt + 1})).await?;
+            tx.commit().await?;
+            Ok(())
+        }
+        .await;
+        match r {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                tracing::warn!(call = %call, attempt = attempt + 1, error = %e, "transcript opt-out attempt failed");
+                last_err = Some(e);
+                tokio::time::sleep(Duration::from_millis(200 * u64::from(attempt + 1))).await;
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("opt-out failed")))
+}
+
 async fn persist_end(state: &AppState, org: OrgId, call: Uuid, end: &SessionEnd) {
     if let Ok(mut tx) = state.db.tenant_tx(org).await {
         let escalation = matches!(end, SessionEnd::Transfer { .. }).then(|| serde_json::to_value(end).unwrap_or_default());
@@ -536,16 +585,20 @@ async fn finalize_call(
     model: &str,
     outcome: systemowl_orchestration::CallOutcome,
 ) {
-    let summary = summary::summarize(ai.as_ref(), model, &outcome).await;
     let st = &outcome.state;
+    // Privacy settings are independent: transcripts (stored during the call),
+    // conversation-derived summaries, and summary notes on tickets.
+    let policy = summary::SummaryPolicy::decide(org_row.store_ai_summaries, st.transcript_opt_out);
+    let (summary, summary_usage) = summary::summarize(ai.as_ref(), model, &outcome, policy).await;
     let (status, outcome_text) = match &outcome.end {
         Some(SessionEnd::Transfer { .. }) => ("in_progress", "transfer_requested"),
         Some(SessionEnd::ProviderFailure) => ("in_progress", "provider_failure_fallback"),
+        Some(SessionEnd::BudgetExceeded) => ("in_progress", "usage_limit_fallback"),
         Some(SessionEnd::Hangup { .. }) => ("completed", "ended_by_agent"),
         Some(SessionEnd::MaxDuration) => ("completed", "max_duration"),
-        Some(SessionEnd::BudgetExceeded) => ("completed", "budget_exceeded"),
         None => ("completed", "caller_hung_up"),
     };
+    let provider_name = ai.name().to_string();
     let res: Result<(), systemowl_database::DbError> = async {
         let mut tx = state.db.tenant_tx(org).await?;
         calls::complete_ai_session(
@@ -559,31 +612,47 @@ async fn finalize_call(
                 customer_id: st.caller.as_ref().map(|c| c.customer_id.0),
                 contact_id: st.verified_caller().map(|c| c.contact_id.0),
                 verification_level: st.verification.as_str(),
-                ai_input_tokens: outcome.usage.input_tokens as i64,
-                ai_output_tokens: outcome.usage.output_tokens as i64,
+                ai_input_tokens: (outcome.usage.input_tokens + summary_usage.input_tokens) as i64,
+                ai_output_tokens: (outcome.usage.output_tokens + summary_usage.output_tokens) as i64,
                 tool_calls: st.stats.tool_calls as i32,
                 interruptions: st.stats.interruptions as i32,
                 transcript_retention_days: Some(org_row.transcript_retention_days),
+                // Re-applied here so an opt-out that failed mid-call is enforced.
+                transcript_opt_out: st.transcript_opt_out,
             },
         )
         .await?;
-        calls::save_summary(&mut tx, org.0, call, &serde_json::to_value(&summary).unwrap_or_default(), &summary.generated_by).await?;
-        // Attach the summary to tickets created during the call for technicians.
-        for reference in &st.stats.tickets_created {
-            let id: Option<Uuid> = systemowl_database::sqlx::query_scalar("SELECT id FROM support_tickets WHERE reference = $1")
-                .bind(reference)
-                .fetch_optional(&mut *tx)
-                .await?;
-            if let Some(id) = id {
-                let note = format!(
-                    "AI call summary\nIssue: {}\nCaller: {}\nSteps: {}\nOutcome: {}\nFollow-up: {}",
-                    summary.issue,
-                    summary.caller,
-                    summary.steps_taken.join("; "),
-                    summary.outcome,
-                    summary.follow_up
-                );
-                tickets::add_note(&mut tx, org.0, id, "ai_agent", None, &note, false, Some(&format!("summary:{call}:{reference}"))).await?;
+        // Post-call summarization is billable AI usage too.
+        usage::record(&mut tx, org.0, Some(call), "ai_input_tokens", summary_usage.input_tokens as f64, &provider_name, model).await?;
+        usage::record(&mut tx, org.0, Some(call), "ai_output_tokens", summary_usage.output_tokens as f64, &provider_name, model).await?;
+        calls::save_summary(
+            &mut tx,
+            org.0,
+            call,
+            &serde_json::to_value(&summary).unwrap_or_default(),
+            &summary.generated_by,
+            summary.content_derived,
+        )
+        .await?;
+        if org_row.attach_summaries_to_tickets {
+            for reference in &st.stats.tickets_created {
+                let id: Option<Uuid> = systemowl_database::sqlx::query_scalar("SELECT id FROM support_tickets WHERE reference = $1")
+                    .bind(reference)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                if let Some(id) = id {
+                    let note = format!(
+                        "{} call summary\nIssue: {}\nCaller: {}\nSteps: {}\nOutcome: {}\nFollow-up: {}",
+                        if summary.content_derived { "AI" } else { "Metadata-only" },
+                        summary.issue,
+                        summary.caller,
+                        summary.steps_taken.join("; "),
+                        summary.outcome,
+                        summary.follow_up
+                    );
+                    tickets::add_note(&mut tx, org.0, id, "ai_agent", None, &note, false, Some(&format!("summary:{call}:{reference}")))
+                        .await?;
+                }
             }
         }
         tx.commit().await?;
@@ -591,7 +660,13 @@ async fn finalize_call(
     }
     .await;
     if let Err(e) = res {
-        tracing::error!(error = %e, "failed to finalize call");
+        tracing::error!(call = %call, error = %e, "failed to finalize call");
+        // The opt-out must hold even if the rest of finalization failed.
+        if st.transcript_opt_out
+            && let Err(e) = apply_opt_out(state, org, call).await
+        {
+            tracing::error!(call = %call, error = %e, "transcript opt-out still not persisted; retention job will purge");
+        }
     }
 }
 
@@ -630,7 +705,7 @@ async fn connect_action(State(state): State<AppState>, Query(q): Query<CallQuery
     let end = load_end(&state, org, call.id).await;
     match end {
         Some(SessionEnd::Transfer { destination_ids, .. }) => dial_next(&state, org, call.id, &destination_ids, 0).await,
-        Some(SessionEnd::Hangup { .. }) | Some(SessionEnd::MaxDuration) | Some(SessionEnd::BudgetExceeded) => {
+        Some(SessionEnd::Hangup { .. }) | Some(SessionEnd::MaxDuration) => {
             xml(r#"<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>"#.into())
         }
         // Provider failure, relay failure (SessionStatus=failed), or unknown: deterministic fallback.

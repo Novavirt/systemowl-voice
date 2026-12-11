@@ -9,13 +9,13 @@
 //! provider reports was actually spoken (`utteranceUntilInterrupt`).
 
 use crate::context::CallState;
-use crate::desk::{CodeCheck, ServiceDesk};
+use crate::desk::{CodeCheck, ServiceDesk, UsageCheck};
 use crate::prompt;
 use crate::tools;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use systemowl_domain::ai::*;
 use systemowl_domain::redact::redact_text;
 use systemowl_domain::verification::{extract_code, scrub_digit_runs};
@@ -66,11 +66,28 @@ pub enum EngineOutput {
         interrupted: bool,
     },
     Usage(Usage),
+    /// Server-side latency for one caller turn.
+    TurnMetrics(TurnMetrics),
     /// The caller opted out of transcript retention: stop storing transcript
     /// lines for this call and delete any already stored.
     TranscriptOptOut,
     /// End the AI session (hang up, transfer, …).
     End(SessionEnd),
+}
+
+/// Server-side timing for one caller turn, measured from when the final
+/// utterance was accepted (after Twilio's end-of-speech detection) to the
+/// first streamed token and to the end of the talk cycle. Excludes Twilio STT
+/// end-pointing and TTS playback, which can only be measured on a live call.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnMetrics {
+    /// Time to first token spoken to the caller in this turn.
+    pub first_token_ms: Option<u64>,
+    /// Per-request time from sending the AI request to its first text token.
+    pub ai_first_token_ms: Vec<u64>,
+    pub total_ms: u64,
+    pub ai_requests: u32,
+    pub tool_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -346,7 +363,20 @@ impl Engine {
         (tok, h)
     }
 
+    /// End the AI session because a usage limit was reached. The caller is
+    /// handed to the support team (transfer or callback) by the telephony
+    /// layer; no limit details are spoken.
+    async fn end_for_budget(&self) -> TurnResult {
+        self.say("I've reached the limit of what I can handle on this call. Let me get you to the support team.").await;
+        let mut inner = self.inner.lock().await;
+        inner.call.end_requested = Some(SessionEnd::BudgetExceeded);
+        let _ = self.out.send(EngineOutput::End(SessionEnd::BudgetExceeded)).await;
+        TurnResult::Completed
+    }
+
     async fn run_turn(&self, cancel: CancellationToken) -> TurnResult {
+        let turn_started = Instant::now();
+        let mut metrics = TurnMetrics::default();
         let mut inner = self.inner.lock().await;
         let mut spoke_anything = false;
         let mut last_char_ws = true;
@@ -355,17 +385,21 @@ impl Engine {
             if cancel.is_cancelled() {
                 return TurnResult::Cancelled;
             }
+            // In-call budget (per call, from the published agent).
             let budget = inner.call.agent.max_conversation_tokens;
             if budget > 0 && inner.usage.input_tokens + inner.usage.output_tokens >= budget {
                 drop(inner);
-                self.say(
-                    "I've reached the limit of what I can do on this call. I'll make sure the support team follows up with you. Goodbye.",
-                )
-                .await;
-                let mut inner = self.inner.lock().await;
-                inner.call.end_requested = Some(SessionEnd::BudgetExceeded);
-                let _ = self.out.send(EngineOutput::End(SessionEnd::BudgetExceeded)).await;
-                return TurnResult::Completed;
+                return self.end_for_budget().await;
+            }
+            // Organization and platform daily limits, re-checked before every AI
+            // request so a long call can't run past them. Errors fail closed.
+            match self.desk.check_usage(inner.call.org_id).await {
+                Ok(UsageCheck::Allowed) => {}
+                Ok(UsageCheck::Exhausted) | Err(_) => {
+                    tracing::warn!("usage limit reached or unverifiable mid-call; ending AI session");
+                    drop(inner);
+                    return self.end_for_budget().await;
+                }
             }
 
             trim_history(&mut inner.history);
@@ -379,6 +413,8 @@ impl Engine {
                 timeout: self.cfg.ai_timeout,
             };
             inner.call.stats.ai_requests += 1;
+            metrics.ai_requests += 1;
+            let request_started = Instant::now();
 
             let mut stream = match self.open_stream(req, &cancel).await {
                 Some(Ok(s)) => s,
@@ -416,6 +452,12 @@ impl Engine {
                     }
                     ev = stream.next() => match ev {
                         Some(Ok(AiEvent::TextDelta(mut t))) => {
+                            if metrics.first_token_ms.is_none() {
+                                metrics.first_token_ms = Some(turn_started.elapsed().as_millis() as u64);
+                            }
+                            if sent.is_empty() && metrics.ai_first_token_ms.len() < metrics.ai_requests as usize {
+                                metrics.ai_first_token_ms.push(request_started.elapsed().as_millis() as u64);
+                            }
                             if sent.is_empty() && !last_char_ws && !t.starts_with(char::is_whitespace) {
                                 t.insert(0, ' ');
                             }
@@ -462,10 +504,12 @@ impl Engine {
             // Tool execution is not cancelled mid-flight, so history always pairs
             // each tool_use with its tool_result and side effects are recorded.
             let mut results = Vec::new();
+            let tools_started = Instant::now();
             for (id, name, input) in calls {
                 let (content, is_error) = tools::execute(&mut inner.call, self.desk.as_ref(), &name, &input).await;
                 results.push(ContentBlock::ToolResult { tool_use_id: id, content: content.to_string(), is_error });
             }
+            metrics.tool_ms += tools_started.elapsed().as_millis() as u64;
             inner.history.push(ChatMessage { role: ChatRole::User, content: results });
         }
 
@@ -473,6 +517,15 @@ impl Engine {
         if !spoke_anything {
             tracing::debug!("turn completed without speech");
         }
+        metrics.total_ms = turn_started.elapsed().as_millis() as u64;
+        tracing::info!(
+            first_token_ms = ?metrics.first_token_ms,
+            total_ms = metrics.total_ms,
+            ai_requests = metrics.ai_requests,
+            tool_ms = metrics.tool_ms,
+            "turn latency"
+        );
+        let _ = self.out.send(EngineOutput::TurnMetrics(metrics)).await;
         if let Some(end) = inner.call.end_requested.clone() {
             inner.ended = true;
             let _ = self.out.send(EngineOutput::End(end)).await;

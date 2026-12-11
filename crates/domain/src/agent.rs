@@ -97,6 +97,9 @@ impl AgentSettings {
         if !(30..=7200).contains(&self.max_call_seconds) {
             return Err("max_call_seconds must be between 30 and 7200".into());
         }
+        if !(10_000..=5_000_000).contains(&self.max_conversation_tokens) {
+            return Err("max_conversation_tokens must be between 10,000 and 5,000,000 (every call needs a budget)".into());
+        }
         if self.max_output_tokens_per_turn < 256 || self.max_output_tokens_per_turn > 32_000 {
             return Err("max_output_tokens_per_turn must be between 256 and 32000".into());
         }
@@ -124,6 +127,9 @@ mod tests {
         let s = AgentSettings { allowed_tools: vec!["rm_rf".into()], ..Default::default() };
         assert!(s.validate().is_err());
         let s = AgentSettings { verification_required: VerificationLevel::Recognized, ..Default::default() };
+        assert!(s.validate().is_err());
+        // Regression: every published agent needs a finite per-call budget.
+        let s = AgentSettings { max_conversation_tokens: 0, ..Default::default() };
         assert!(s.validate().is_err());
     }
 }

@@ -112,6 +112,8 @@ struct Desk {
     callbacks: Mutex<HashMap<String, String>>,
     on_call: Uuid,
     on_call_available: bool,
+    /// 0 = allowed, 1 = exhausted, 2 = error.
+    usage_state: std::sync::atomic::AtomicU8,
 }
 
 impl Desk {
@@ -133,6 +135,7 @@ impl Desk {
             callbacks: Mutex::new(HashMap::new()),
             on_call: Uuid::now_v7(),
             on_call_available: true,
+            usage_state: std::sync::atomic::AtomicU8::new(0),
         }
     }
 }
@@ -216,6 +219,13 @@ impl ServiceDesk for Desk {
     }
     async fn record_tool_execution(&self, r: ToolExecutionRecord) {
         self.records.lock().unwrap().push(r);
+    }
+    async fn check_usage(&self, _o: OrgId) -> Result<UsageCheck, DeskError> {
+        match self.usage_state.load(std::sync::atomic::Ordering::SeqCst) {
+            0 => Ok(UsageCheck::Allowed),
+            1 => Ok(UsageCheck::Exhausted),
+            _ => Err(DeskError::Internal("db down".into())),
+        }
     }
 }
 
@@ -729,4 +739,125 @@ fn greeting_includes_transcription_notice() {
     a.transcript_notice = Some("This call is transcribed. Say \"don't transcribe\" to opt out.".into());
     let g = a.disclosed_greeting();
     assert!(g.contains("AI support assistant") && g.contains("transcribed"), "{g}");
+}
+
+// ---------------------------------------------------------------------------
+// Usage enforcement, latency metrics, provider-failure hygiene, summaries
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn daily_limit_reached_mid_call_ends_the_session_before_the_next_ai_request() {
+    for state in [1u8, 2u8] {
+        let desk = Arc::new(Desk::new());
+        let ai = MockAi::scripted(vec![ChatMessage::assistant_text("Sure."), ChatMessage::assistant_text("Should never be generated.")]);
+        let mut h = start(ai.clone(), desk.clone(), ALL, "+15555550100").await;
+        h.say("hello").await;
+        desk.usage_state.store(state, std::sync::atomic::Ordering::SeqCst);
+        let (spoken, outs) = h.say("and another thing").await;
+        assert!(spoken.contains("support team"), "{spoken}");
+        assert!(outs.iter().any(|o| matches!(o, EngineOutput::End(SessionEnd::BudgetExceeded))), "state {state}");
+        assert_eq!(ai.requests().len(), 1, "no AI request after limits are exhausted or unverifiable (state {state})");
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn per_call_token_budget_is_enforced() {
+    let ai = MockAi::scripted(vec![ChatMessage::assistant_text("One."), ChatMessage::assistant_text("Two.")]);
+    let (otx, mut orx) = mpsc::channel(256);
+    let (itx, irx) = mpsc::channel(8);
+    let mut a = agent(ALL);
+    a.max_conversation_tokens = 1; // exhausted after the first response
+    let state = CallState::new(CallSessionId::new(), OrgId::new(), "+15555550100".into(), a);
+    let engine = Engine::new(state, Arc::new(ai.clone()), Arc::new(Desk::new()), otx, EngineConfig::default());
+    engine.start().await;
+    let task = tokio::spawn(engine.run(irx));
+    itx.send(EngineInput::Utterance("hi".into())).await.unwrap();
+    // Let the first turn complete (and its usage be counted) before the next.
+    while let Ok(Some(o)) = tokio::time::timeout(Duration::from_secs(2), orx.recv()).await {
+        if matches!(o, EngineOutput::TurnMetrics(_)) {
+            break;
+        }
+    }
+    itx.send(EngineInput::Utterance("more".into())).await.unwrap();
+    let mut ended = false;
+    while let Ok(Some(o)) = tokio::time::timeout(Duration::from_secs(2), orx.recv()).await {
+        if matches!(o, EngineOutput::End(SessionEnd::BudgetExceeded)) {
+            ended = true;
+            break;
+        }
+    }
+    assert!(ended);
+    assert_eq!(ai.requests().len(), 1);
+    itx.send(EngineInput::Hangup).await.unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn turn_metrics_report_time_to_first_token() {
+    let ai = MockAi::scripted(vec![ChatMessage::assistant_text("Hello there friend")]).with_token_delay(Duration::from_millis(20));
+    let mut h = start(ai, Arc::new(Desk::new()), ALL, "+15555550100").await;
+    let (_, outs) = h.say("hi").await;
+    let m = outs.iter().find_map(|o| if let EngineOutput::TurnMetrics(m) = o { Some(m.clone()) } else { None }).expect("metrics emitted");
+    let ttft = m.first_token_ms.expect("first token measured");
+    assert!(ttft >= 15 && ttft <= m.total_ms, "{m:?}");
+    assert_eq!(m.ai_requests, 1);
+    assert_eq!(m.ai_first_token_ms.len(), 1);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn provider_errors_never_reach_the_caller() {
+    let ai = MockAi::scripted(vec![]);
+    ai.push_error("invalid:x-api-key sk-ant-SECRET is invalid for https://internal.example/v1");
+    ai.push_error("auth");
+    let mut h = start(ai, Arc::new(Desk::new()), ALL, "+15555550100").await;
+    let (a, outs_a) = h.say("hello").await;
+    let (b, outs_b) = h.say("hello?").await;
+    for spoken in [&a, &b] {
+        for leak in ["sk-ant", "api-key", "invalid", "internal.example", "401", "auth"] {
+            assert!(!spoken.to_lowercase().contains(leak), "caller heard {leak:?}: {spoken}");
+        }
+    }
+    for o in outs_a.iter().chain(&outs_b) {
+        if let EngineOutput::Transcript { text, .. } = o {
+            assert!(!text.contains("sk-ant"), "{text}");
+        }
+    }
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn metadata_only_summaries_make_no_ai_request_and_contain_no_conversation() {
+    use systemowl_orchestration::summary::{SummaryPolicy, summarize};
+    let ai = MockAi::scripted(vec![ChatMessage::assistant_text("Let's fix your VPN.")]);
+    let mut h = start(ai.clone(), Arc::new(Desk::new()), ALL, "+15555550100").await;
+    h.say("my secret project Bluebird VPN is down").await;
+    let out = h.finish().await;
+    let before = ai.requests().len();
+    let (s, usage) = summarize(&ai, "mock", &out, SummaryPolicy::MetadataOnly).await;
+    assert_eq!(ai.requests().len(), before, "no AI request");
+    assert_eq!(usage, systemowl_domain::ai::Usage::default());
+    assert!(!s.content_derived);
+    let json = serde_json::to_string(&s).unwrap();
+    assert!(!json.contains("Bluebird") && !json.contains("VPN"), "{json}");
+    assert_eq!(SummaryPolicy::decide(true, true), SummaryPolicy::MetadataOnly);
+    assert_eq!(SummaryPolicy::decide(false, false), SummaryPolicy::MetadataOnly);
+    assert_eq!(SummaryPolicy::decide(true, false), SummaryPolicy::Full);
+}
+
+#[tokio::test]
+async fn full_summaries_report_their_usage() {
+    use systemowl_orchestration::summary::{SummaryPolicy, summarize};
+    let ai = MockAi::scripted(vec![ChatMessage::assistant_text("Okay.")]);
+    let mut h = start(ai.clone(), Arc::new(Desk::new()), ALL, "+15555550100").await;
+    h.say("printer jam").await;
+    let out = h.finish().await;
+    ai.push(ChatMessage::assistant_text(
+        r#"{"issue":"Printer jam","caller":"Jane","steps_taken":[],"outcome":"x","tickets":[],"follow_up":"","sentiment":"neutral"}"#,
+    ));
+    let (s, usage) = summarize(&ai, "mock", &out, SummaryPolicy::Full).await;
+    assert_eq!(s.generated_by, "ai");
+    assert!(s.content_derived);
+    assert!(usage.input_tokens > 0 && usage.output_tokens > 0);
 }

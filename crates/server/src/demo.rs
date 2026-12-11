@@ -312,3 +312,45 @@ pub async fn seed(state: &AppState) -> Result<Uuid> {
     tracing::info!(%org_id, ai_provider, "demo organization seeded");
     Ok(org_id)
 }
+
+/// Register a judge or tester as a contact of the synthetic "Northstar
+/// Manufacturing" customer in the **demo** tenant, so they can pass email
+/// verification with their own phone and inbox and see only synthetic data.
+/// Refuses to touch any organization that is not flagged `is_demo`.
+pub async fn add_demo_contact(state: &AppState, phone: &str, email: &str, first: &str, last: &str) -> Result<Uuid> {
+    anyhow::ensure!(telephony::valid_e164(phone), "phone must be E.164, e.g. +15555550123");
+    anyhow::ensure!(email.contains('@') && !email.contains(char::is_whitespace), "invalid email");
+    let org = demo_org_id(&state.db).await?.ok_or_else(|| anyhow::anyhow!("demo organization not seeded (run seed-demo)"))?;
+    let mut tx = state.db.tenant_tx(OrgId(org)).await?;
+    let o = orgs::get_org(&mut tx, org).await?.ok_or_else(|| anyhow::anyhow!("demo organization missing"))?;
+    anyhow::ensure!(o.is_demo, "refusing: target organization is not a demo tenant");
+    let customer = directory::list_customers(&mut tx)
+        .await?
+        .into_iter()
+        .find(|c| c.name == "Northstar Manufacturing")
+        .ok_or_else(|| anyhow::anyhow!("demo customer missing"))?;
+    // Caller ID must map to exactly one contact; refuse duplicates.
+    anyhow::ensure!(
+        directory::contact_by_phone(&mut tx, phone).await?.is_none(),
+        "a contact with this phone already exists in the demo tenant"
+    );
+    let c = directory::create_contact(
+        &mut tx,
+        org,
+        &directory::ContactInput {
+            customer_id: customer.id,
+            site_id: None,
+            first_name: first.into(),
+            last_name: last.into(),
+            email: Some(email.into()),
+            phone_e164: Some(phone.into()),
+            mobile_e164: None,
+            title: Some("Hackathon judge / tester".into()),
+            is_vip: false,
+            active: true,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(c.id)
+}

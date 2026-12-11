@@ -96,8 +96,14 @@ content, knowledge articles, ticket text, and model output are all untrusted.
   hourly. Admins can delete a transcript. Transcript views are audited.
 - Audio recording isn't implemented. A database `CHECK` constraint keeps
   `recording_enabled` false until a consent workflow exists.
-- The operational call summary is still stored after an opt-out, because
-  technicians need it for the ticket. It contains no verification codes.
+- After an opt-out, only a **metadata-only** summary is stored: outcome,
+  ticket references, verification level, and tool counts, with no
+  conversation content. No AI summarization request is made. Organizations
+  can separately disable AI summaries (`store_ai_summaries`) and summary notes
+  on tickets (`attach_summaries_to_tickets`).
+- Database triggers enforce consent regardless of code path. Inserts for
+  opted-out calls, or for orgs with transcripts disabled, are dropped. Setting
+  the opt-out flag deletes stored lines. The flag can't be reverted.
 
 ## Abuse controls
 Per-org limits on concurrent calls, calls per caller per hour, maximum call
@@ -124,7 +130,8 @@ audited as well.
 | `twilio::relay` | Find the call to pick the signing token | `call` query param | `call_sessions` reference row (read-only). Unknown IDs get the same 403 |
 | `twilio::load_call_for_callback` | Same, for connect, dial, and status callbacks | `call` query param | Same |
 | `twilio::status_callback` | Find the call by `CallSid` | Unauthenticated `CallSid` (read-only) | Same |
-| `spawn_retention_job`, `retention` CLI | Cross-tenant retention | None | Deletes expired transcripts, challenges, sessions, tokens. Closes stale calls |
+| `spawn_retention_job`, `retention` CLI | Cross-tenant retention | None | Deletes expired transcripts, transcripts of opted-out calls, challenges, sessions, tokens. Closes stale calls |
+| `usage::platform_totals` (admission, mid-call check) | Platform-wide limits | None (only runs when platform limits are configured) | Aggregates only: count of active calls, sum of today's usage |
 
 Every other database access runs in `tenant_tx(org)`, with `org` taken from
 session membership or from a call row found through one of the lookups above
@@ -151,6 +158,24 @@ keys or reference checks; agent settings JSON is now checked as well.
 | F14 | No transcription disclosure or opt-out | Medium | Notice in greeting, voice opt-out, deletion, SQL insert guard; recording forbidden by constraint | `transcript_notice_and_opt_out_are_enforced`, `no_transcript_notice_when_transcripts_are_disabled`, `audio_recording_cannot_be_enabled`, `engine.rs::transcript_opt_out_*` |
 | F15 | Postgres init script interpolated the app password into SQL | Medium | psql variable (`:'pw'`) | Compose smoke test with a password containing quotes |
 | F16 | Compose ran containers with default privileges and no limits | Medium | read-only rootfs, `no-new-privileges`, `cap_drop: ALL`, memory, CPU, and PID limits, Redis auth, unprivileged nginx, health checks, log rotation, TLS profile, backup profile | Compose smoke test (manual, see CHANGELOG) |
+
+## Review 2 findings (2026-12-10) and fixes
+| # | Finding | Severity | Fix | Regression test |
+|---|---|---|---|---|
+| F17 | A caller's transcript opt-out still produced an AI summary from the conversation, stored it, and added it to tickets | High | Summary policy: an opt-out or `store_ai_summaries = false` produces a **metadata-only** summary. No AI request is made and no conversation content is stored | `hardening.rs::caller_opt_out_suppresses_conversation_derived_summaries`, `engine.rs::metadata_only_summaries_*` |
+| F18 | Transcripts, AI summaries, and ticket notes were governed by a single setting | Medium | Independent org settings: `store_transcripts`, `store_ai_summaries`, `attach_summaries_to_tickets` | `ai_summaries_follow_the_org_setting_independently_of_transcripts`, `ticket_summary_notes_follow_their_own_setting` |
+| F19 | Opt-out deletion failures were silently ignored (`unwrap_or(0)`) | Medium | Retries with logging, re-applied in `finalize_call`, retention-job safety net, and verification that 0 lines remain | Covered by the opt-out tests. Failures are logged with the call ID only |
+| F20 | Opt-out was enforced only in the WebSocket writer and one SQL statement | Medium | DB triggers: inserts for opted-out calls or orgs with transcripts disabled are dropped; setting the flag deletes lines; the flag can't be reverted | `transcript_consent_is_enforced_by_the_database` |
+| F21 | Daily token and spend limits were only checked at admission; a long call could run past them | Medium | `ServiceDesk::check_usage` runs before every AI request and fails closed. Exhaustion hands the caller to a human or a callback | `engine.rs::daily_limit_reached_mid_call_*`, `hardening.rs::daily_limit_reached_during_a_call_hands_off_to_the_support_team` |
+| F22 | A per-call token budget of 0 meant unlimited | Low | Published agents need a budget between 10k and 5M tokens | `engine.rs::per_call_token_budget_is_enforced`, domain validation |
+| F23 | No platform-wide protection for the hosted demo | Medium | `PLATFORM_MAX_CONCURRENT_CALLS`, `PLATFORM_DAILY_AI_TOKENS`, and `PLATFORM_DAILY_SPEND_USD`, enforced under a platform-wide admission lock (taken before the org lock) and mid-call | `platform_limits_protect_the_hosted_demo` |
+| F24 | Post-call summarization tokens weren't recorded in usage or call totals | Low | Recorded as usage and included in call totals | `summarization_usage_is_accounted` |
+| F25 | Need to prove provider errors (which may echo request details) never reach callers | — | Verified that callers only hear generic phrases | `engine.rs::provider_errors_never_reach_the_caller` |
+
+`usage::platform_totals` is a new privileged read. It briefly elevates inside
+a tenant transaction to read **aggregates only** (active-call count, today's
+token and spend sums), then restores the tenant scope. It has been added to
+the privileged-path list below.
 
 ## Open items
 - [ ] Redis-backed rate limiting before running more than one instance.
