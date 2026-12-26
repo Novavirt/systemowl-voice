@@ -7,7 +7,7 @@ for the hackathon. Nothing depends on a Novavirt-hosted control plane.
 ```bash
 git clone <your fork> systemowl-voice && cd systemowl-voice
 cp .env.example .env
-docker run --rm systemowl-voice:0.1.0 gen-key    # or: openssl rand -base64 32
+docker run --rm ghcr.io/novavirt/systemowl-voice:0.1.0 gen-key   # or: openssl rand -base64 32
 # Edit .env: PUBLIC_BASE_URL, passwords, SYSTEMOWL_MASTER_KEYS, SYSTEMOWL_VERIFICATION_PEPPER,
 # ANTHROPIC_API_KEY, TWILIO_AUTH_TOKEN, SMTP_URL, EMAIL_FROM
 ```
@@ -17,8 +17,18 @@ of version control. Use URL-safe random values for database passwords (e.g.
 `openssl rand -hex 24`), because they are embedded in `DATABASE_URL`.
 
 ## 2. Start
+Two equivalent options use the same hardened `docker-compose.yml`:
+
 ```bash
+# Prebuilt multi-platform images from ghcr.io (set SYSTEMOWL_VERSION in .env):
+docker compose -f docker-compose.yml -f docker-compose.prebuilt.yml up -d
+# ...or build from source:
 docker compose up -d --build
+```
+The README covers image tags, provenance verification, and the
+`COMPOSE_FILE` shortcut ([Deployment (Docker)](../README.md#deployment-docker)).
+
+```bash
 docker compose exec app systemowl-voice create-user admin@example.com "Admin"   # needs SYSTEMOWL_NEW_PASSWORD:
 #   docker compose exec -e SYSTEMOWL_NEW_PASSWORD='…' app systemowl-voice create-user admin@example.com "Admin"
 ```
@@ -92,8 +102,31 @@ production, `SYSTEMOWL_ENV=production` enforces:
 - a database role without SUPERUSER or BYPASSRLS.
 
 ## Upgrades
-`docker compose pull && docker compose up -d --build`. Migrations apply on
-startup. Take a backup first (see [database.md](database.md#backup-and-restore)).
+Take a backup first (`docker compose --profile backup run --rm backup`, see
+[database.md](database.md#backup-and-restore)). Migrations apply on startup and
+are forward-only.
+- Prebuilt images: check out the new release tag, set `SYSTEMOWL_VERSION`, then
+  `docker compose -f docker-compose.yml -f docker-compose.prebuilt.yml pull` and `... up -d`.
+- From source: `git pull` (or check out the tag), then `docker compose up -d --build`.
+
+## Releasing (maintainers)
+Images are built and published by `.github/workflows/ci.yml` after all CI jobs
+pass:
+- every push to `main` publishes `main`, `sha-<short>`, and `sha-<long>`;
+- a tag `vX.Y.Z` publishes `X.Y.Z`, `X.Y`, `X` (from 1.0 on), and `latest`;
+- a pre-release tag `vX.Y.Z-rc.N` publishes only its own version and SHA tags.
+
+To release:
+1. Set `version` under `[workspace.package]` in `Cargo.toml` and move the
+   CHANGELOG entries under the new version. Merge to `main`.
+2. `git tag -a vX.Y.Z -m "vX.Y.Z" && git push origin vX.Y.Z`. The publish
+   jobs refuse a tag that doesn't match the Cargo version.
+
+The arm64 images build on GitHub's native `ubuntu-24.04-arm` runners, which are
+free for public repositories. The first publish creates both GHCR packages.
+An organization owner must then set each package's visibility to **Public**
+(Package settings → Danger Zone) if it isn't already, so that anonymous
+`docker pull` works.
 
 ## Future hosted domain
 Nothing is hardcoded. A future `voice.systemowl.com` deployment only needs

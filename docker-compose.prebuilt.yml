@@ -1,0 +1,24 @@
+# Prebuilt-image deployment: run the published images from GitHub Container
+# Registry instead of building from source. This file only overrides the image
+# source of `app` and `web`; everything else (hardening, volumes, health checks,
+# TLS and backup profiles) comes from docker-compose.yml.
+#
+#   # in .env: SYSTEMOWL_VERSION=0.1.0   (a release, `latest`, `main`, or `sha-<commit>`)
+#   docker compose -f docker-compose.yml -f docker-compose.prebuilt.yml pull
+#   docker compose -f docker-compose.yml -f docker-compose.prebuilt.yml up -d
+#
+# Or set COMPOSE_FILE=docker-compose.yml:docker-compose.prebuilt.yml in .env so
+# that plain `docker compose ...` commands use the prebuilt images.
+#
+# The source-based workflow (`docker compose up -d --build`) is unchanged.
+
+services:
+  app:
+    build: !reset null
+    image: ${SYSTEMOWL_IMAGE_REGISTRY:-ghcr.io/novavirt}/systemowl-voice:${SYSTEMOWL_VERSION:?set SYSTEMOWL_VERSION in .env (a release such as 0.1.0, or latest, main, sha-<commit>)}
+    pull_policy: missing
+
+  web:
+    build: !reset null
+    image: ${SYSTEMOWL_IMAGE_REGISTRY:-ghcr.io/novavirt}/systemowl-voice-web:${SYSTEMOWL_VERSION:?set SYSTEMOWL_VERSION in .env (a release such as 0.1.0, or latest, main, sha-<commit>)}
+    pull_policy: missing

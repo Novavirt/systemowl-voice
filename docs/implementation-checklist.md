@@ -29,7 +29,9 @@ Last updated: 2026-12-10 (review 2: privacy and usage). Live-integration test pl
 | OpenAPI document | ✅ | `/api/openapi.json`. Schemas derived, operations listed and tested for ref integrity |
 | Structured JSON logging | 🟢 | `LOG_JSON` |
 | Docker image + Compose (backend, frontend, Postgres/pgvector, Redis) | 🟢 | Hardened (read-only rootfs, dropped caps, limits, health checks, Redis auth, unprivileged nginx, TLS and backup profiles). Smoke-tested locally. Not yet run on a VPS |
-| CI (fmt, clippy, tests with Postgres, web checks, audits, docker) | 🟢 | `.github/workflows/ci.yml`. Not yet executed on GitHub (repo not published) |
+| CI (fmt, clippy, tests with Postgres, web checks, audits, docker) | 🟢 | `.github/workflows/ci.yml`. Runs on GitHub. The `security` job failed on every push to `main` because `rustsec/audit-check` couldn't create a check run with the read-only token; it now runs `cargo audit` directly (2026-12-25) |
+| Image publishing (GHCR, amd64 + arm64, SBOM, provenance) | 🟡 | `images` and `publish` jobs in `ci.yml`, gated on all CI jobs, pushes to `main` and `v*` tags only. Validated locally with actionlint, `docker compose config`, and an amd64 build with SBOM and provenance. **Not yet run on GitHub**: the first run happens when this merges to `main`, and the packages then need to be set public |
+| Prebuilt-image Compose deployment | 🟢 | `docker-compose.prebuilt.yml` (override). Config validated; not yet pulled from GHCR because no image is published yet |
 
 ## Authentication and authorization
 | Item | Status | Notes |
