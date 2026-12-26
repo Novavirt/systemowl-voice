@@ -109,6 +109,99 @@ See [`docs/deployment.md`](docs/deployment.md#twilio-setup). In short:
    and its status callback to `{PUBLIC_BASE_URL}/twilio/status`.
 4. Register the number in **Phone Numbers**.
 
+## Deployment (Docker)
+
+A single VPS runs the whole stack with Docker Compose: backend, frontend,
+PostgreSQL + pgvector, Redis, plus optional automatic TLS and backups. You can
+**build from source** or run **prebuilt images**. Both use the same hardened
+`docker-compose.yml`. Details: [`docs/deployment.md`](docs/deployment.md).
+
+### Published images
+
+CI publishes multi-platform images (`linux/amd64`, `linux/arm64`) to GitHub
+Container Registry:
+
+| Image | Contents |
+|---|---|
+| `ghcr.io/novavirt/systemowl-voice` | Backend (`app` target of the `Dockerfile`) |
+| `ghcr.io/novavirt/systemowl-voice-web` | Admin UI and reverse proxy (`frontend` target) |
+
+| Tag | Published when | Use for |
+|---|---|---|
+| `1.2.3`, `1.2`, `1`, `latest` | A stable release tag `v1.2.3` is pushed (`1` only from 1.0 on) | Production. Pin an exact version |
+| `1.3.0-rc.1` | A pre-release tag is pushed. It never moves `latest` | Release testing |
+| `main` | Every push to `main` | Development builds |
+| `sha-<7 chars>`, `sha-<40 chars>` | Every published commit | Pinning an exact build |
+
+Images are published only after the full CI suite passes (Rust, web, security
+audit, Docker build). Only pushes to `main` and release tags in this repository
+publish. Pull requests, including those from forks, never do. Each image
+includes an SBOM and SLSA build provenance, plus a signed GitHub attestation.
+Verify an image before deploying it:
+
+```bash
+gh attestation verify oci://ghcr.io/novavirt/systemowl-voice:0.1.0 --owner Novavirt
+docker buildx imagetools inspect ghcr.io/novavirt/systemowl-voice:0.1.0 --format '{{ json .SBOM }}'
+```
+
+### Option A: prebuilt images (recommended for servers)
+
+```bash
+# The Compose files and deploy/ configs come from the repository, at the release you run.
+git clone --depth 1 --branch v0.1.0 https://github.com/Novavirt/systemowl-voice.git && cd systemowl-voice
+cp .env.example .env && chmod 600 .env
+# In .env, set every value (see "Configuration" below), and:
+#   SYSTEMOWL_VERSION=0.1.0
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.prebuilt.yml   # optional: lets plain `docker compose` use the images
+docker compose -f docker-compose.yml -f docker-compose.prebuilt.yml pull
+docker compose -f docker-compose.yml -f docker-compose.prebuilt.yml up -d     # UI on 127.0.0.1:8081
+docker compose -f docker-compose.yml -f docker-compose.prebuilt.yml --profile tls up -d   # + automatic HTTPS (Caddy)
+```
+
+`docker-compose.prebuilt.yml` only swaps the `app` and `web` build steps for
+the published images. All hardening, health checks, volumes, and profiles come
+from `docker-compose.yml`. Set `SYSTEMOWL_IMAGE_REGISTRY` to pull from a mirror.
+
+### Option B: build from source
+
+```bash
+cp .env.example .env && chmod 600 .env    # fill in every value
+docker compose up -d --build              # builds both images locally from the Dockerfile
+```
+
+### Configuration
+
+Every variable is documented in [`.env.example`](.env.example). At minimum:
+`PUBLIC_BASE_URL` (your public HTTPS URL), `POSTGRES_PASSWORD`,
+`APP_DB_PASSWORD`, `REDIS_PASSWORD` (URL-safe values, e.g. `openssl rand -hex 24`),
+`SYSTEMOWL_MASTER_KEYS` and `SYSTEMOWL_VERIFICATION_PEPPER` (generate with
+`docker run --rm ghcr.io/novavirt/systemowl-voice:0.1.0 gen-key`),
+`TWILIO_AUTH_TOKEN`, `ANTHROPIC_API_KEY`, `SMTP_URL`, and `EMAIL_FROM`. For the
+built-in TLS profile, also set `SYSTEMOWL_DOMAIN` and `ACME_EMAIL`. Create the
+first admin with
+`docker compose exec -e SYSTEMOWL_NEW_PASSWORD='…' app systemowl-voice create-user admin@example.com "Admin"`.
+
+### Upgrades
+
+Database migrations run automatically when the new backend starts. They are
+forward-only, so **take a backup first**:
+
+```bash
+docker compose --profile backup run --rm backup          # writes ./backups/systemowl-<timestamp>.dump
+```
+
+- **Prebuilt images:** read the [CHANGELOG](CHANGELOG.md), then check out the
+  new release so the Compose files and configs match it (`git fetch --tags && git checkout v0.2.0`).
+  Set `SYSTEMOWL_VERSION=0.2.0` in `.env`, then run
+  `docker compose -f docker-compose.yml -f docker-compose.prebuilt.yml pull` and
+  `docker compose -f docker-compose.yml -f docker-compose.prebuilt.yml up -d`.
+- **From source:** `git pull` (or check out the new tag), then `docker compose up -d --build`.
+
+To roll back, set the previous version and restore the backup taken before
+the upgrade if migrations ran (see [`docs/database.md`](docs/database.md#backup-and-restore)).
+A floating tag (`latest`, `main`) changes on every `pull`, so pin an exact
+version in production.
+
 ## Tests
 
 ```bash

@@ -6,6 +6,28 @@ SemVer.
 
 ## [Unreleased] — 0.1.0
 
+### Container images (2026-12-25)
+- CI publishes multi-platform (`linux/amd64`, `linux/arm64`) images to
+  `ghcr.io/novavirt/systemowl-voice` (backend) and
+  `ghcr.io/novavirt/systemowl-voice-web` (frontend), built from the existing
+  `Dockerfile` targets on native runners. Pushes to `main` publish `main` and
+  `sha-*` tags. Release tags `vX.Y.Z` publish semantic version tags and `latest`
+  (not for pre-releases).
+- Publishing runs only after every CI job passes, only for pushes to `main`
+  and release tags in this repository (never pull requests), with per-job
+  `GITHUB_TOKEN` permissions. Actions in the publish jobs are pinned to
+  commit SHAs.
+- Images carry BuildKit SBOM and SLSA provenance (`mode=max`) attestations, and
+  each multi-platform tag gets a signed GitHub build-provenance attestation
+  (`gh attestation verify`).
+- New `docker-compose.prebuilt.yml` override to deploy the published images.
+  The source-based `docker compose up -d --build` workflow is unchanged.
+- README: deployment, configuration, upgrade, and image-verification
+  instructions.
+- Fixed: the CI `security` job failed on pushes to `main` because
+  `rustsec/audit-check` needs `checks: write`. It now runs `cargo audit`
+  directly with the read-only token.
+
 ### Privacy and usage (review 2, 2026-12-10)
 Details: `docs/security-model.md#review-2-findings-2026-12-10-and-fixes` (F17–F25). Each item has a regression test.
 - A transcript opt-out now suppresses conversation-derived summaries. Only a

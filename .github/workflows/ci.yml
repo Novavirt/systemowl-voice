@@ -2,8 +2,11 @@ name: CI
 on:
   push:
     branches: [main]
+    # Release tags publish versioned images (see the `images` jobs below).
+    tags: ['v[0-9]+.[0-9]+.[0-9]+', 'v[0-9]+.[0-9]+.[0-9]+-*']
   pull_request:
 
+# Read-only by default. Only the image publishing jobs get more, per job.
 permissions:
   contents: read
 
@@ -64,9 +67,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+      # Run cargo-audit directly: rustsec/audit-check needs `checks: write` to
+      # report, and failed on pushes to main with the read-only token.
+      # Advisories fail the job; informational warnings (unmaintained) don't.
+      - uses: dtolnay/rust-toolchain@stable
+      - name: cargo audit
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit
       - name: npm audit
         working-directory: apps/web
         run: npm audit --audit-level=high --omit=dev
@@ -78,3 +86,176 @@ jobs:
       - uses: actions/checkout@v4
       - run: docker build --target app -t systemowl-voice:ci .
       - run: docker build --target frontend -t systemowl-voice-web:ci .
+
+  # ---------------------------------------------------------------------------
+  # Image publishing: ghcr.io/novavirt/systemowl-voice (backend) and
+  # ghcr.io/novavirt/systemowl-voice-web (frontend), linux/amd64 + linux/arm64.
+  #
+  # Runs only for pushes to `main` and release tags in this repository, and only
+  # after every CI job above has passed. Pull requests (including forks) never
+  # reach these jobs, and this workflow never uses `pull_request_target`.
+  #
+  # Each platform builds natively on its own runner and is pushed by digest.
+  # The publish job then merges the digests into one multi-platform tag set and
+  # adds a signed GitHub build-provenance attestation. BuildKit also attaches an
+  # SBOM and SLSA provenance to every platform image.
+  # ---------------------------------------------------------------------------
+  images:
+    name: Build image (${{ matrix.target }}, ${{ matrix.arch }})
+    needs: [rust, web, security, docker]
+    if: >-
+      github.event_name == 'push' &&
+      github.repository == 'Novavirt/systemowl-voice' &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        target: [app, frontend]
+        arch: [amd64, arm64]
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+          - target: app
+            image: ghcr.io/novavirt/systemowl-voice
+            title: SystemOwl Voice
+          - target: frontend
+            image: ghcr.io/novavirt/systemowl-voice-web
+            title: SystemOwl Voice web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Release tag must match the workspace version
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml)
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::Tag $TAG does not match Cargo.toml workspace version $version"
+            exit 1
+          fi
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ matrix.image }}
+          labels: |
+            org.opencontainers.image.title=${{ matrix.title }}
+            org.opencontainers.image.licenses=MIT
+            org.opencontainers.image.vendor=Novavirt Inc.
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: ${{ matrix.target }}
+          platforms: linux/${{ matrix.arch }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ matrix.image }},push-by-digest=true,name-canonical=true,push=true
+          sbom: true
+          provenance: mode=max
+          cache-from: type=gha,scope=${{ matrix.target }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.target }}-${{ matrix.arch }}
+      - name: Export digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digests-${{ matrix.target }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish image (${{ matrix.target }})
+    needs: [images]
+    runs-on: ubuntu-latest
+    # Keep `main` pointing at the newest commit when pushes land close together.
+    concurrency:
+      group: publish-${{ matrix.target }}-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write      # push the multi-platform tags and the attestation
+      id-token: write      # Sigstore signing for the provenance attestation
+      attestations: write  # store the attestation in this repository
+    strategy:
+      matrix:
+        target: [app, frontend]
+        include:
+          - target: app
+            image: ghcr.io/novavirt/systemowl-voice
+          - target: frontend
+            image: ghcr.io/novavirt/systemowl-voice-web
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-${{ matrix.target }}-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        env:
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: index
+        with:
+          images: ${{ matrix.image }}
+          # `latest` only for stable releases (vX.Y.Z without a pre-release suffix).
+          flavor: latest=false
+          tags: |
+            type=raw,value=main,enable=${{ github.ref == 'refs/heads/main' }}
+            type=sha,format=short
+            type=sha,format=long
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}},enable=${{ !startsWith(github.ref, 'refs/tags/v0.') }}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
+          annotations: |
+            org.opencontainers.image.licenses=MIT
+            org.opencontainers.image.vendor=Novavirt Inc.
+      - name: Create multi-platform manifest
+        id: manifest
+        env:
+          IMAGE: ${{ matrix.image }}
+          DIGESTS_DIR: ${{ runner.temp }}/digests
+        run: |
+          mapfile -t tags < <(jq -r '.tags[]' <<<"$DOCKER_METADATA_OUTPUT_JSON")
+          mapfile -t annotations < <(jq -r '.annotations[]' <<<"$DOCKER_METADATA_OUTPUT_JSON")
+          args=()
+          for t in "${tags[@]}"; do args+=(--tag "$t"); done
+          for a in "${annotations[@]}"; do args+=(--annotation "$a"); done
+          sources=()
+          for f in "$DIGESTS_DIR"/*; do sources+=("$IMAGE@sha256:$(basename "$f")"); done
+          [ "${#sources[@]}" -eq 2 ] || { echo "::error::expected 2 platform digests, got ${#sources[@]}"; exit 1; }
+          docker buildx imagetools create "${args[@]}" "${sources[@]}"
+          digest=$(docker buildx imagetools inspect "${tags[0]}" --format '{{json .Manifest}}' | jq -r .digest)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          {
+            echo "### ${IMAGE}"
+            echo "Digest: \`$digest\`"
+            for t in "${tags[@]}"; do echo "- \`$t\`"; done
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ matrix.image }}
+          subject-digest: ${{ steps.manifest.outputs.digest }}
+          push-to-registry: true
